@@ -12,7 +12,7 @@ let legacyMode=false, legacyPin=sessionStorage.getItem('taxi-legacy-pin')||'', l
 const LEGACY_DRIVERS=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,gender:'m',color:COLORS[i%COLORS.length],avatar:'car',pin:'gesetzt'}));
 function legacyStore(k,v){const key='taxi-legacy-'+k;if(v===undefined){try{return JSON.parse(localStorage.getItem(key)||'null')}catch(e){return null}}localStorage.setItem(key,JSON.stringify(v));return v}
 function legacyDrivers(){const ov=legacyStore('drivers')||{};return LEGACY_DRIVERS.map(d=>({...d,...(ov[d.id]||{})}))}
-function legacyState(){const drivers=legacyDrivers();const me=drivers.find(d=>d.name===legacyName)||drivers[0];const local=legacyStore('state')||{};return {me,drivers,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.7.0',apiVersion:2}}
+function legacyState(){const drivers=legacyDrivers();const me=drivers.find(d=>d.name===legacyName)||drivers[0];const local=legacyStore('state')||{};return {me,drivers,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.8.0',apiVersion:2}}
 function saveLegacy(mut){const st=legacyState();mut(st);legacyStore('state',{events:st.events,orders:st.orders,vacations:st.vacations,messages:st.messages,locations:st.locations});return st}
 
 function requestId(){
@@ -42,7 +42,7 @@ async function api(action, args = {}) {
   if(!data||typeof data.ok!=='boolean') throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.');
   if(data.api==='API2' && !('result' in data)){
     legacyMode=true; backendVersion=data.version||'1.2'; lastSync=Date.now();
-    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.7.0',apiVersion:2};
+    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.8.0',apiVersion:2};
     if(action==='login'){
       const d=LEGACY_DRIVERS.find(x=>x.id===Number(args.driverId));
       const r=await legacyFetch({action:'login',name:d?d.name:'',pin:args.pin});
@@ -442,31 +442,103 @@ window.sendMessage=function(){
   act(()=>api('messageSend',{token,driverId,group,text,image,scan}),(image?'Bild':'Nachricht')+' gesendet.');
 };
 
-let mapHandle=null,map3d=false,mapFollow=true,mapSelected=null,mapZoom=14;
+let mapHandle=null,map3d=false,mapFollow=true,mapSelected=null,mapZoom=12;
+let trafficData={items:[],radar:[],loadedAt:0,loading:false,error:'',radarLoaded:false};
+let trafficFilter='alle',trafficSelected=null,mapCenterOverride=null;
+const TRAFFIC_ROADS=['A1','A3','A4','A57','A59','A61','A555','A560','A562','A565'];
+const TRAFFIC_HOME={lat:50.627,lng:7.022};
 function freshLocations(){const now=Date.now();return state.locations.filter(l=>now-l.updatedAt<5*60*1000&&isFinite(l.lat)&&isFinite(l.lng));}
 function speedKmh(l){return l&&l.speed!=null&&isFinite(l.speed)?Math.max(0,Math.round(l.speed*3.6)):null;}
 function trafficLabel(l){const v=speedKmh(l);if(v===null)return 'Verkehr unbekannt';if(v<8)return 'Stau / steht';if(v<25)return 'Zähflüssig';return 'Fließt';}
+function distKm(a,b){const R=6371,dLat=(b.lat-a.lat)*Math.PI/180,dLng=(b.lng-a.lng)*Math.PI/180,x=Math.sin(dLat/2)**2+Math.cos(a.lat*Math.PI/180)*Math.cos(b.lat*Math.PI/180)*Math.sin(dLng/2)**2;return 2*R*Math.asin(Math.sqrt(x));}
+function canSeeRadar(){return !!(state.me.isAdmin||(state.me.blitzer&&statusOf(state.events,state.me.id).key!=='work'));}
+async function loadTraffic(force){
+  if(trafficData.loading)return;
+  if(!force&&Date.now()-trafficData.loadedAt<180000)return;
+  trafficData.loading=true;
+  const jobs=[];
+  for(const road of TRAFFIC_ROADS)for(const svc of ['warning','roadworks','closure']){
+    jobs.push(fetch('https://verkehr.autobahn.de/o/autobahn/'+road+'/services/'+svc,{cache:'no-store'})
+      .then(r=>{if(!r.ok)throw new Error(r.status);return r.json();})
+      .then(d=>({road,svc,arr:Array.isArray(d[svc])?d[svc]:[]})).catch(()=>null));
+  }
+  try{
+    const results=await Promise.all(jobs),now=Date.now(),items=[];
+    for(const r of results){if(!r)continue;for(const x of r.arr){
+      const lat=Number(x.coordinate&&x.coordinate.lat),lng=Number(x.coordinate&&x.coordinate.long);
+      if(!isFinite(lat)||!isFinite(lng))continue;
+      const start=x.startTimestamp?Date.parse(x.startTimestamp):null;
+      if(r.svc==='warning'&&x.future)continue;
+      if(r.svc==='roadworks'&&x.future)continue;
+      if(r.svc==='closure'&&x.future&&!(start&&start<=now+86400000))continue;
+      const d=distKm(TRAFFIC_HOME,{lat,lng});if(d>95)continue;
+      const desc=(Array.isArray(x.description)?x.description:[]).map(v=>String(v).trim()).filter(Boolean);
+      const delay=Number(x.delayTimeValue||0);
+      items.push({id:r.svc+':'+x.identifier,kind:r.svc==='warning'?'stau':r.svc==='roadworks'?'baustelle':'sperrung',
+        road:r.road,title:x.title||r.road,subtitle:(x.subtitle||'').trim(),lat,lng,dist:d,delay:isFinite(delay)?delay:0,
+        future:!!x.future,start,geometry:x.geometry&&x.geometry.type==='LineString'?x.geometry:null,
+        text:desc.filter(v=>!/^Beginn:|^Zeitraum|^\(Ende/.test(v)).slice(0,4).join(' · ')});
+    }}
+    items.sort((a,b)=>({stau:0,sperrung:1,baustelle:2}[a.kind]-{stau:0,sperrung:1,baustelle:2}[b.kind])||a.dist-b.dist);
+    trafficData.items=items;trafficData.loadedAt=Date.now();trafficData.error=results.some(Boolean)?'':'Verkehrsdaten gerade nicht erreichbar.';
+  }catch(e){trafficData.error='Verkehrsdaten gerade nicht erreichbar.';}
+  if(!trafficData.radarLoaded){
+    try{const r=await fetch('assets/radar-fest.json');const g=await r.json();
+      trafficData.radar=(g.features||[]).map(f=>({id:'radar:'+f.properties.id,kind:'radar',road:'Radar fest',lat:f.geometry.coordinates[1],lng:f.geometry.coordinates[0],
+        dist:distKm(TRAFFIC_HOME,{lat:f.geometry.coordinates[1],lng:f.geometry.coordinates[0]}),
+        title:'Feste Geschwindigkeitskontrolle',subtitle:f.properties.maxspeed?('Tempo '+f.properties.maxspeed+' km/h'):'',text:'Fester Standort aus OpenStreetMap. Keine mobile Live-Meldung.',geometry:null,delay:0,future:false,start:null}))
+        .sort((a,b)=>a.dist-b.dist);
+      trafficData.radarLoaded=true;
+    }catch(e){}
+  }
+  trafficData.loading=false;
+  if(tab==='karte')render();
+}
+function trafficVisible(){
+  let items=trafficData.items;
+  if(trafficFilter==='radar')items=canSeeRadar()?trafficData.radar.slice(0,40):[];
+  else if(trafficFilter!=='alle')items=items.filter(x=>x.kind===trafficFilter);
+  else if(canSeeRadar())items=items.concat(trafficData.radar.slice(0,15));
+  return items;
+}
+function trafficIcon(k){return {stau:'🔴',baustelle:'🚧',sperrung:'⛔',radar:'📸'}[k]||'🚦';}
+function trafficKindLabel(k){return {stau:'Stau / Warnung',baustelle:'Baustelle',sperrung:'Sperrung',radar:'Radar fest'}[k]||k;}
+function trafficReports(){
+  const counts={stau:0,baustelle:0,sperrung:0};
+  trafficData.items.forEach(x=>counts[x.kind]++);
+  const list=trafficVisible().slice(0,60);
+  const filters=[['alle','Alle'],['stau','🔴 Stau '+counts.stau],['baustelle','🚧 Baustellen '+counts.baustelle],['sperrung','⛔ Sperrungen '+counts.sperrung],['radar','📸 Radar']];
+  return `<section class="traffic-reports"><div class="row between"><h3>Tagesmeldungen</h3><button class="map-tool" onclick="loadTraffic(true)">↻ Live</button></div>
+  <p class="muted">${trafficData.loading?'Live-Verkehr wird geladen …':trafficData.loadedAt?('Stand '+fmtTime(trafficData.loadedAt)+' Uhr · Umkreis 95 km um Meckenheim · direkt in der Karte'):'Live-Verkehr wird geladen …'}${trafficData.error?' · '+esc(trafficData.error):''}</p>
+  <div class="traffic-filters">${filters.map(f=>`<button class="${trafficFilter===f[0]?'on':''}" onclick="trafficFilter='${f[0]}';render()">${f[1]}</button>`).join('')}</div>
+  ${trafficFilter==='radar'&&!canSeeRadar()?'<p class="muted">📸 Radar nur mit Admin-Freigabe und nicht während laufender Schicht/Fahrt (§ 23 StVO). Admin/Dispo sieht die Planung.</p>':''}
+  <div class="traffic-list">${list.length?list.map(x=>`<button class="traffic-item ${trafficSelected===x.id?'sel':''}" onclick="focusTraffic('${esc(x.id)}')">
+    <span class="traffic-ico">${trafficIcon(x.kind)}</span><span><b>${esc(x.title)}</b><small>${trafficKindLabel(x.kind)}${x.subtitle?' · '+esc(x.subtitle):''} · ${Math.round(x.dist)} km${x.delay?' · +'+x.delay+' Min.':''}${x.future?' · ab '+fmtDateTime(x.start):''}</small>${x.text?`<small>${esc(x.text)}</small>`:''}</span></button>`).join('')
+    :'<p class="muted">Keine Meldung in dieser Auswahl im Umkreis.</p>'}</div>
+  <p class="traffic-source">Quelle Verkehr/Baustellen/Sperrungen: Die Autobahn GmbH des Bundes, dl-de/by-2-0. Feste Radarstandorte: © OpenStreetMap-Mitwirkende, ODbL. Keine mobilen Live-Blitzer, kein geteilter Account.</p></section>`;
+}
+window.loadTraffic=loadTraffic;
+window.focusTraffic=id=>{const x=trafficVisible().find(v=>v.id===id)||trafficData.items.find(v=>v.id===id)||trafficData.radar.find(v=>v.id===id);if(!x)return;trafficSelected=id;mapCenterOverride={lat:x.lat,lng:x.lng};mapZoom=Math.max(mapZoom,13);render();};
 function mapTab(){
   const isAdmin=state.me.isAdmin===1;
   const fresh=freshLocations().filter(l=>isAdmin||l.driverId===state.me.id);
   const rows=state.drivers.filter(d=>d.active&&(isAdmin||d.id===state.me.id)).map(d=>{
     const l=fresh.find(x=>x.driverId===d.id),st=statusOf(state.events,d.id),v=speedKmh(l);
     return `<button class="map-driver ${mapSelected===d.id?'sel':''}" onclick="focusDriver(${d.id})"><span class="taxi-car" style="background:${esc(d.color||'#f2b705')}">🚕</span><span class="map-driver-main"><b>${esc(d.name)}</b><small>${esc(d.vehicle||'')} · ${esc(st.label)}</small><small>${l?trafficLabel(l)+(v!==null?' · '+v+' km/h':'')+' · vor '+Math.max(0,Math.round((Date.now()-l.updatedAt)/1000))+' Sek.':'Kein Live-Standort'}</small></span><b class="map-speed">${v!==null?v+'<small> km/h</small>':'–'}</b></button>
-    ${l?`<div class="map-actions"><a target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}&travelmode=driving">🧭 Google Navigation</a><a target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=map&center=${l.lat},${l.lng}&zoom=16&basemap=roadmap&layer=traffic">🚦 Verkehr/Stau</a></div>`:''}`;
+    ${l?`<div class="map-actions"><a target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}&travelmode=driving">🧭 Google Navigation</a></div>`:''}`;
   }).join('');
-  setTimeout(initLiveMap,0);
+  setTimeout(()=>{loadTraffic(false);initLiveMap();},0);
+  const counts={stau:0,baustelle:0,sperrung:0};trafficData.items.forEach(x=>counts[x.kind]++);
   return `<div class="map-dashboard"><section class="map-stage">
-    <div class="map-toolbar"><div><h2>Live-Karte</h2><small>${fresh.length} Taxi live · Straßennamen · Tagesverkehr</small></div><span class="spacer"></span>
+    <div class="map-toolbar"><div><h2>Live-Karte</h2><small>${fresh.length} Taxi live · 🔴 ${counts.stau} Stau/Warnungen · 🚧 ${counts.baustelle} Baustellen · ⛔ ${counts.sperrung} Sperrungen</small></div><span class="spacer"></span>
+    <button class="map-tool ${trafficFilter==='stau'?'on':''}" onclick="trafficFilter=trafficFilter==='stau'?'alle':'stau';render()">🚦 Verkehr</button>
     <button class="map-tool ${map3d?'on':''}" onclick="toggleMap3d()">${map3d?'2D':'3D'}</button>
     <button class="map-tool" onclick="mapZoomBy(-1)" aria-label="Verkleinern">−</button>
     <button class="map-tool" onclick="mapZoomBy(1)" aria-label="Vergrößern">+</button>
-    <button class="map-tool ${mapFollow?'on':''}" onclick="mapFollow=!mapFollow;render()">Folgen</button>
-    <a class="map-tool" target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=map&center=${fresh[0]?fresh[0].lat+','+fresh[0].lng:'50.627,7.022'}&zoom=13&basemap=roadmap&layer=traffic">🚦 Verkehr</a></div>
-    <div class="map-viewport ${map3d?'is-3d':''}"><div id="liveMap"></div><div id="mapFallback" class="map-fallback" hidden>Karte lädt … Fahrerliste bleibt verfügbar.</div></div>
-    <div class="traffic-legend"><span><i class="dot red"></i>Stau &lt;8 km/h</span><span><i class="dot yellow"></i>Zäh &lt;25</span><span><i class="dot green"></i>Fließt</span><span>Live nur in Schicht</span><span>${state.me.isAdmin?'Admin sieht alle Fahrer':'Fahrer sehen nur sich selbst – Datenschutz'}</span></div>
-    <div class="traffic-tools"><a class="map-tool" target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=map&center=50.627,7.022&zoom=12&basemap=roadmap&layer=traffic">🚦 Stau/Unfall Google Verkehr</a>
-    ${state.me.blitzer?'<a class="map-tool" target="_blank" rel="noopener" href="https://www.blitzer.de/">📸 Blitzer.de (eigenes Konto)</a><span class="muted">Admin-Freigabe aktiv. Kein geteiltes Passwort. Während der Fahrt keine Blitzer-App bedienen/nutzen (§ 23 StVO).</span>':'<span class="muted">📸 Blitzer-Bereich nur mit Admin-Freigabe je Fahrer. Kein Account-/Passwort-Teilen.</span>'}</div>
-  </section><aside class="map-list"><h3>Fahrerliste</h3>${rows}</aside></div>`;
+    <button class="map-tool ${mapFollow?'on':''}" onclick="mapFollow=!mapFollow;render()">Folgen</button></div>
+    <div class="map-viewport ${map3d?'is-3d':''}"><div id="liveMap"></div><div id="mapFallback" class="map-fallback" hidden>Karte lädt … Meldungen und Fahrerliste bleiben verfügbar.</div></div>
+    <div class="traffic-legend"><span><i class="dot red"></i>Stau/Warnung live</span><span><i class="dot orange"></i>Baustelle</span><span><i class="dot black"></i>Sperrung</span><span>📸 Radar fest${canSeeRadar()?'':' (gesperrt)'}</span><span>Live nur in Schicht</span><span>${state.me.isAdmin?'Admin sieht alle Fahrer':'Fahrer sehen nur sich selbst – Datenschutz'}</span></div>
+  </section><aside class="map-list">${trafficReports()}<h3>Fahrerliste</h3>${rows}</aside></div>`;
 }
 async function loadMapAssets(){
   if(window.MapHelpers&&window.HatchMaps)return;
@@ -476,6 +548,18 @@ async function loadMapAssets(){
     await new Promise((resolve,reject)=>{const s=document.createElement('script');s.src=src;s.onload=resolve;s.onerror=reject;document.head.appendChild(s);});
   }
 }
+function trafficOverlays(){
+  const items=trafficVisible();
+  const lines={type:'FeatureCollection',features:items.filter(x=>x.geometry).map(x=>({type:'Feature',geometry:x.geometry,properties:{kind:x.kind,title:x.title}}))};
+  const points={type:'FeatureCollection',features:items.map(x=>({type:'Feature',geometry:{type:'Point',coordinates:[x.lng,x.lat]},properties:{kind:x.kind,title:x.title}}))};
+  const color=['match',['get','kind'],'stau','#d92d20','baustelle','#f79009','sperrung','#111111','radar','#7c3aed','#d92d20'];
+  return [{id:'traffic',data:lines,layers:[
+    {id:'traffic-line-casing',type:'line',source:'traffic',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#ffffff','line-width':['interpolate',['linear'],['zoom'],9,5,14,10],'line-opacity':0.85}},
+    {id:'traffic-line',type:'line',source:'traffic',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':color,'line-width':['interpolate',['linear'],['zoom'],9,3,14,7],'line-opacity':0.95}}
+  ]},{id:'traffic-points',data:points,layers:[
+    {id:'traffic-point',type:'circle',source:'traffic-points',paint:{'circle-color':color,'circle-radius':['interpolate',['linear'],['zoom'],9,4,14,8],'circle-stroke-color':'#ffffff','circle-stroke-width':2}}
+  ]}];
+}
 async function initLiveMap(){
   const el=document.getElementById('liveMap');if(!el)return;
   const fresh=freshLocations();
@@ -483,16 +567,17 @@ async function initLiveMap(){
   try{
     await loadMapAssets();
     if(mapHandle&&mapHandle.destroy)mapHandle.destroy();
-    const center=places.find(p=>p.driverId===mapSelected)||places[0]||{lat:50.627,lng:7.022};
-    mapHandle=MapHelpers.mountMap(el,{places,center:{lat:center.lat,lng:center.lng},zoom:mapZoom,baseStyle:'light',
+    const center=mapCenterOverride||places.find(p=>p.driverId===mapSelected)||places[0]||TRAFFIC_HOME;
+    mapHandle=MapHelpers.mountMap(el,{places,center:{lat:center.lat,lng:center.lng},zoom:mapZoom,baseStyle:'light',overlays:trafficOverlays(),
+      tooltip:feature=>feature.properties.title||'Verkehrsmeldung',
       marker:(place,index,selected)=>`<div class="taxi-marker ${selected?'sel':''}">🚕<span>${esc((state.drivers.find(d=>d.id===place.driverId)||{}).name||'')}</span></div>`,
-      onSelectPlace:i=>{mapSelected=i===null?null:places[i].driverId;render();}
-    },()=>{const f=document.getElementById('mapFallback');if(f){f.hidden=false;f.textContent='Karte auf diesem Gerät nicht verfügbar. Fahrerliste und Google Navigation funktionieren.';}});
+      onSelectPlace:i=>{mapSelected=i===null?null:places[i].driverId;if(i!==null)mapCenterOverride=null;render();}
+    },()=>{const f=document.getElementById('mapFallback');if(f){f.hidden=false;f.textContent='Karte auf diesem Gerät nicht verfügbar. Tagesmeldungen und Fahrerliste funktionieren.';}});
   }catch(e){const f=document.getElementById('mapFallback');if(f){f.hidden=false;f.textContent='Karte konnte nicht geladen werden. Internet prüfen.';}}
 }
-window.focusDriver=id=>{mapSelected=id;mapFollow=true;render();};
+window.focusDriver=id=>{mapSelected=id;mapFollow=true;mapCenterOverride=null;render();};
 window.toggleMap3d=()=>{map3d=!map3d;render();};
-window.mapZoomBy=d=>{mapZoom=Math.max(10,Math.min(18,mapZoom+d));render();};
+window.mapZoomBy=d=>{mapZoom=Math.max(9,Math.min(18,mapZoom+d));render();};
 
 function adminTab(){
   const now=Date.now(), month=dayKey(now).slice(0,7);

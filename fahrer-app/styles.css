@@ -114,3 +114,17 @@ main.wrap:has(.map-dashboard){max-width:1500px;padding-left:0;padding-right:0}
 .scanner{height:100dvh;max-width:760px;margin:auto;padding:16px;background:var(--surface);overflow:auto}.scan-stage{position:relative;margin:14px 0;background:#111}.scan-stage img{width:100%;max-height:68dvh;object-fit:contain;display:block}.scan-stage svg{position:absolute;inset:0;width:100%;height:100%}.scan-stage polygon{fill:#f2b70533;stroke:#f2b705;stroke-width:1}.corner{position:absolute;width:34px;height:34px;border-radius:50%;border:3px solid #fff;background:var(--accent);transform:translate(-50%,-50%);touch-action:none;box-shadow:0 2px 8px #0008}
 .traffic-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:9px 14px;border-top:1px solid var(--line)}
 @media print{.nav,.top{display:none!important}main.wrap{overflow:visible}}
+
+/* Live traffic in map v1.8.0 */
+.dot.orange{background:#f79009}.dot.black{background:#111}
+.traffic-reports{border-bottom:1px solid var(--line);background:var(--surface)}
+.traffic-reports h3{margin:0;padding:14px 14px 4px}.traffic-reports .muted{padding:0 14px}
+.traffic-filters{display:flex;gap:6px;flex-wrap:wrap;padding:8px 14px}
+.traffic-filters button{border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:7px 10px;font-weight:750;color:var(--text)}
+.traffic-filters button.on{background:var(--accent);border-color:var(--accent);color:#111}
+.traffic-list{max-height:46dvh;overflow-y:auto}
+.traffic-item{width:100%;display:flex;gap:10px;text-align:left;background:transparent;border:0;border-top:1px solid var(--line);padding:10px 14px;color:var(--text)}
+.traffic-item.sel{background:#fff8df;box-shadow:inset 3px 0 0 var(--accent)}
+.traffic-item span:last-child{display:grid;gap:2px;min-width:0}.traffic-item small{color:var(--dim);line-height:1.35}
+.traffic-ico{font-size:19px;flex:0 0 auto}.traffic-source{font-size:11px;color:var(--dim);padding:8px 14px 12px;margin:0}
+@media(max-width:900px){.traffic-list{max-height:none;overflow:visible}}
