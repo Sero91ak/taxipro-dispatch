@@ -6,7 +6,7 @@
  * Der Einrichtungscode steht nur im Ausführungsprotokoll und in Script Properties.
  */
 const TZ = 'Europe/Berlin';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.7.0';
 const API_VERSION = 2;
 const SEED = [
   [1,'Serhat','Dispo / Admin','m','#111111','crown','',1,1,0],
@@ -22,12 +22,12 @@ const SEED = [
   [11,'Mohammed','Wagen 9 · KTS/RE','m','#0f766e','heart','',0,1,10]
 ];
 const TABLES = {
-  Fahrer:['id','name','vehicle','gender','color','avatar','pinHash','isAdmin','active','sort'],
+  Fahrer:['id','name','vehicle','gender','color','avatar','pinHash','isAdmin','active','sort','vehicleNumber','blitzer'],
   Sitzungen:['tokenHash','driverId','expiresAt'],
   Schicht:['id','driverId','type','at','atText'],
   Urlaub:['id','driverId','fromDay','toDay','kind','status','note','createdAt'],
   Auftraege:['id','driverId','title','details','pickupAt','fromPlace','toPlace','status','createdAt'],
-  Nachrichten:['id','driverId','direction','text','imageFileId','readByAdmin','readByDriver','createdAt','kind'],
+  Nachrichten:['id','driverId','direction','text','imageFileId','readByAdmin','readByDriver','createdAt','kind','senderId'],
   Standorte:['driverId','lat','lng','accuracy','speed','heading','updatedAt'],
   LoginVersuche:['driverId','fails','lockedUntil'],
   Anfragen:['requestId','action','actorHash','resultJson','createdAt']
@@ -250,7 +250,7 @@ function drivers_() {
 }
 function publicDriver_(d, full) {
   const o = {id:Number(d.id), name:String(d.name), vehicle:d.vehicle || null, gender:String(d.gender||'m'),
-    color:String(d.color||'#f2b705'), avatar:String(d.avatar||'car'), isAdmin:Number(d.isAdmin)||0};
+    color:String(d.color||'#f2b705'), avatar:String(d.avatar||'car'), vehicleNumber:d.vehicleNumber===''?null:Number(d.vehicleNumber), blitzer:Number(d.blitzer)||0, isAdmin:Number(d.isAdmin)||0};
   if (full) { o.pin = d.pinHash ? 'gesetzt' : ''; o.active = Number(d.active)||0; }
   return o;
 }
@@ -361,7 +361,7 @@ const ACTIONS = {
     const isAdmin = Number(me.isAdmin) === 1;
     const all = drivers_();
     const nameOf = function(id){ const d=all.filter(function(x){return Number(x.id)===Number(id);})[0]; return d?String(d.name):'Fahrer'; };
-    const since = Date.now() - 92*24*60*60*1000;
+    const since = Date.now() - 731*24*60*60*1000; // Kalender/Export bis 2 Jahre
     const events = rows_('Schicht').filter(function(e){ return Number(e.at) > since && (isAdmin || Number(e.driverId)===Number(me.id)); })
       .sort(function(a,b){ return Number(a.at)-Number(b.at); })
       .map(function(e){ return {id:Number(e.id), driverId:Number(e.driverId), type:String(e.type), at:Number(e.at)}; });
@@ -389,10 +389,10 @@ const ACTIONS = {
         .map(function(o){ return {id:Number(o.id), driverId:o.driverId===''?null:Number(o.driverId), title:String(o.title),
           details:o.details||null, pickupAt:dateTimeText_(o.pickupAt) || null, fromPlace:o.fromPlace||null, toPlace:o.toPlace||null,
           status:String(o.status), createdAt:Number(o.createdAt)}; }),
-      messages:rows_('Nachrichten').filter(function(m){ return isAdmin || Number(m.driverId)===Number(me.id); })
+      messages:rows_('Nachrichten').filter(function(m){ return isAdmin || Number(m.driverId)===Number(me.id) || String(m.direction)==='gruppe' || Number(m.driverId)===0; })
         .sort(function(a,b){ return Number(a.createdAt)-Number(b.createdAt); }).slice(-300)
         .map(function(m){ return {id:Number(m.id), driverId:Number(m.driverId), driverName:nameOf(m.driverId),
-          direction:String(m.direction), kind:String(m.kind || (m.imageFileId ? 'bild' : 'text')), text:String(m.text||''), imageUrl:imageData_(m.imageFileId),
+          direction:String(m.direction), senderId:m.senderId===''?null:Number(m.senderId), kind:String(m.kind || (m.imageFileId ? 'bild' : 'text')), text:String(m.text||''), imageUrl:imageData_(m.imageFileId),
           readByAdmin:Number(m.readByAdmin)||0, readByDriver:Number(m.readByDriver)||0, createdAt:Number(m.createdAt)}; }),
       locations:locations
     };
@@ -472,7 +472,7 @@ const ACTIONS = {
     const text = String(args.text||'').trim().slice(0,1000);
     if (!text && !args.image) return {ok:false,error:'Bitte Text schreiben oder Bild wählen.'};
     const isAdmin = Number(me.isAdmin)===1;
-    const target = isAdmin ? Number(args.driverId || me.id) : Number(me.id);
+    const group = !!args.group; const target = group ? 0 : (isAdmin ? Number(args.driverId || me.id) : Number(me.id));
     let fileId = '';
     if (args.image) {
       if (['image/jpeg','image/png','image/webp'].indexOf(args.image.mimeType)<0) return {ok:false,error:'Nur JPG, PNG oder WebP.'};
@@ -488,8 +488,8 @@ const ACTIONS = {
       fileId = folder.createFile(blob).getId();
     }
     const kind = args.image ? (args.scan ? 'scan' : 'bild') : 'text';
-    append_('Nachrichten', {driverId:target, direction:isAdmin?'von_dispo':'an_dispo', text:text, imageFileId:fileId,
-      readByAdmin:isAdmin?1:0, readByDriver:isAdmin?0:1, createdAt:Date.now(), kind:kind});
+    append_('Nachrichten', {driverId:target, senderId:Number(me.id), direction:group?'gruppe':isAdmin?'von_dispo':'an_dispo', text:text, imageFileId:fileId,
+      readByAdmin:isAdmin||group?1:0, readByDriver:isAdmin&&!group?0:1, createdAt:Date.now(), kind:kind});
     return {ok:true,error:null};
   },
   messageRead: function(args) {
@@ -513,7 +513,7 @@ const ACTIONS = {
     if (!name) throw new Error('Name fehlt.');
     const pin = String(args.pin||'');
     if (pin) { var pp2 = pinProblem_(pin, args.id||0); if (pp2) throw new Error(pp2); }
-    const vals = {name:name.slice(0,60), vehicle:String(args.vehicle||'').slice(0,60),
+    const vals = {name:name.slice(0,60), vehicle:String(args.vehicle||'').slice(0,60), vehicleNumber:args.vehicleNumber==null?'':Number(args.vehicleNumber), blitzer:Number(args.blitzer)?1:0, color:/^#[0-9a-fA-F]{6}$/.test(String(args.color||''))?args.color:'#f2b705', avatar:String(args.avatar||'car').slice(0,20),
       gender:args.gender==='w'?'w':'m', active:Number(args.active)?1:0, isAdmin:0}; // Admin ist exakt nur Serhat (id 1), siehe unten
     if (pin) vals.pinHash = hashPin_(pin);
     if (args.id) {
@@ -523,27 +523,32 @@ const ACTIONS = {
       updateRow_('Fahrer', d._row, vals);
     } else {
       if (vals.name.trim().toLowerCase()==='serhat') throw new Error('Serhat ist bereits der einzige Admin.');
-      vals.id = nextId_('Fahrer'); vals.isAdmin=0; vals.pinHash = vals.pinHash || ''; vals.color = '#f2b705'; vals.avatar = 'car';
+      vals.id = nextId_('Fahrer'); vals.isAdmin=0; vals.pinHash = vals.pinHash || '';
       vals.sort = drivers_().reduce(function(m,d){ return Math.max(m, Number(d.sort)||0); }, 0) + 1;
       appendRowObj_('Fahrer', vals);
     }
     return {ok:true};
   },
   exportCsv: function(args) {
-    authAdmin_(args.token);
+    const me = auth_(args.token);
     const month = String(args.month||'');
-    if (!/^\d{4}-\d{2}$/.test(month)) throw new Error('Monat ungültig.');
+    const from = String(args.from || (month + '-01'));
+    const to = String(args.to || '9999-12-31');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) throw new Error('Zeitraum ungültig.');
+    const maxFrom = Utilities.formatDate(new Date(Date.now()-731*86400000), TZ, 'yyyy-MM-dd');
+    if (from < maxFrom) throw new Error('Export maximal 2 Jahre.');
+    const onlyDriver = Number(me.isAdmin)===1 ? (args.driverId?Number(args.driverId):null) : Number(me.id);
     const all = drivers_();
     const lines = ['Fahrer;Wagen;Datum;Ereignis;Zeit'];
     rows_('Schicht').sort(function(a,b){return Number(a.at)-Number(b.at);}).forEach(function(e){
       const day = Utilities.formatDate(new Date(Number(e.at)), TZ, 'yyyy-MM-dd');
-      if (day.indexOf(month)!==0) return;
+      if (day < from || day > to) return; if (onlyDriver && Number(e.driverId)!==onlyDriver) return;
       const d = all.filter(function(x){return Number(x.id)===Number(e.driverId);})[0];
       const label = {start:'Start',pause:'Pause',resume:'Weiter',end:'Ende'}[e.type] || e.type;
       const csvCell = function(v){ return '"' + String(v == null ? '' : v).replace(/"/g,'""') + '"'; };
       lines.push([d?d.name:e.driverId, d?d.vehicle:'', day, label,
         Utilities.formatDate(new Date(Number(e.at)), TZ, 'dd.MM.yyyy HH:mm:ss')].map(csvCell).join(';'));
     });
-    return {csv:'\uFEFF' + lines.join('\n'), filename:'arbeitszeiten-' + month + '.csv'};
+    return {csv:'\uFEFF' + lines.join('\n'), filename:'arbeitszeiten-' + from + '_' + to + '.csv'};
   }
 };

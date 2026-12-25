@@ -6,12 +6,13 @@ const COLORS = ['#f2b705','#2563eb','#db2777','#7c3aed','#059669','#0891b2','#ea
 let apiUrl = (window.TAXI_APP_CONFIG && window.TAXI_APP_CONFIG.API_URL) || localStorage.getItem('taxi-api-url') || '';
 let token = localStorage.getItem('taxi-token') || '';
 let boot = null, state = null, tab = 'start', selectedDriver = null, pin = '', setupStep = false, loginStep = 'drivers';
-let chatDriver = null, pendingImage = null, calCursor = null, watchId = null, wakeLock = null, lastLocSent = 0, locStatus = 'aus';
+let chatDriver = null, chatMode='dispo', scanEditor=null, pendingImage = null, calCursor = null, watchId = null, wakeLock = null, lastLocSent = 0, locStatus = 'aus';
 let busy = false, notice = '', error = '', lastSync = 0, backendVersion = '', formDrafts = {};
 let legacyMode=false, legacyPin=sessionStorage.getItem('taxi-legacy-pin')||'', legacyName=localStorage.getItem('taxi-legacy-name')||'';
 const LEGACY_DRIVERS=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,gender:'m',color:COLORS[i%COLORS.length],avatar:'car',pin:'gesetzt'}));
 function legacyStore(k,v){const key='taxi-legacy-'+k;if(v===undefined){try{return JSON.parse(localStorage.getItem(key)||'null')}catch(e){return null}}localStorage.setItem(key,JSON.stringify(v));return v}
-function legacyState(){const me=LEGACY_DRIVERS.find(d=>d.name===legacyName)||LEGACY_DRIVERS[0];const local=legacyStore('state')||{};return {me,drivers:LEGACY_DRIVERS,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.6.0',apiVersion:2}}
+function legacyDrivers(){const ov=legacyStore('drivers')||{};return LEGACY_DRIVERS.map(d=>({...d,...(ov[d.id]||{})}))}
+function legacyState(){const drivers=legacyDrivers();const me=drivers.find(d=>d.name===legacyName)||drivers[0];const local=legacyStore('state')||{};return {me,drivers,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.7.0',apiVersion:2}}
 function saveLegacy(mut){const st=legacyState();mut(st);legacyStore('state',{events:st.events,orders:st.orders,vacations:st.vacations,messages:st.messages,locations:st.locations});return st}
 
 function requestId(){
@@ -41,7 +42,7 @@ async function api(action, args = {}) {
   if(!data||typeof data.ok!=='boolean') throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.');
   if(data.api==='API2' && !('result' in data)){
     legacyMode=true; backendVersion=data.version||'1.2'; lastSync=Date.now();
-    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.6.0',apiVersion:2};
+    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.7.0',apiVersion:2};
     if(action==='login'){
       const d=LEGACY_DRIVERS.find(x=>x.id===Number(args.driverId));
       const r=await legacyFetch({action:'login',name:d?d.name:'',pin:args.pin});
@@ -63,7 +64,7 @@ async function api(action, args = {}) {
     if(action==='messageSend'){
       const text=args.text||(args.scan?'Dokument-Scan':'Bild');
       legacyFetch({action:args.scan?'scan':'chat',name:legacyName,pin:legacyPin,text,code:text,typ:args.scan?'Dokument':'Chat'}).catch(()=>{});
-      saveLegacy(st=>st.messages.push({id:Date.now(),driverId:args.driverId||st.me.id,driverName:legacyName,direction:st.me.isAdmin?'von_dispo':'an_dispo',kind:args.scan?'scan':args.image?'bild':'text',text,imageUrl:args.image?'data:'+args.image.mimeType+';base64,'+args.image.dataBase64:null,readByAdmin:0,readByDriver:0,createdAt:Date.now()}));
+      saveLegacy(st=>st.messages.push({id:Date.now(),driverId:args.group?0:(args.driverId||st.me.id),senderId:st.me.id,driverName:legacyName,direction:args.group?'gruppe':st.me.isAdmin?'von_dispo':'an_dispo',kind:args.scan?'scan':args.image?'bild':'text',text,imageUrl:args.image?'data:'+args.image.mimeType+';base64,'+args.image.dataBase64:null,readByAdmin:0,readByDriver:0,createdAt:Date.now()}));
       return {ok:true};
     }
     if(action==='messageRead') return {ok:true};
@@ -71,7 +72,9 @@ async function api(action, args = {}) {
     if(action==='orderStatus'){saveLegacy(st=>{const o=st.orders.find(x=>x.id===args.id);if(o){if(args.status==='loeschen')st.orders=st.orders.filter(x=>x.id!==args.id);else o.status=args.status}});return {ok:true}}
     if(action==='vacationCreate'){saveLegacy(st=>st.vacations.unshift({id:Date.now(),driverId:st.me.id,driverName:st.me.name,fromDay:args.fromDay,toDay:args.toDay,kind:args.kind,status:'beantragt',note:args.note}));return {ok:true}}
     if(action==='vacationDecide'){saveLegacy(st=>{const v=st.vacations.find(x=>x.id===args.id);if(v){if(args.action==='loeschen')st.vacations=st.vacations.filter(x=>x.id!==args.id);else v.status=args.action}});return {ok:true}}
-    if(action==='profileUpdate'||action==='driverSave') return {ok:true};
+    if(action==='profileUpdate'){const ov=legacyStore('drivers')||{};const me=legacyState().me;ov[me.id]={...(ov[me.id]||{}),color:args.color,avatar:args.avatar};legacyStore('drivers',ov);return {ok:true}}
+    if(action==='driverSave'){const ov=legacyStore('drivers')||{};const id=args.id||Math.max(...LEGACY_DRIVERS.map(d=>d.id))+1;ov[id]={...(ov[id]||{}),name:args.name,vehicle:args.vehicle,vehicleNumber:args.vehicleNumber,gender:args.gender,active:args.active,blitzer:args.blitzer?1:0,color:args.color||(ov[id]||{}).color,avatar:args.avatar||(ov[id]||{}).avatar};legacyStore('drivers',ov);return {ok:true}}
+    if(action==='exportCsv'){const st=legacyState();const from=args.from||((args.month||'')+'-01'),to=args.to||'9999-12-31';const rows=[['Fahrer','Wagen','Datum','Ereignis','Zeit']];st.events.filter(e=>(args.driverId?e.driverId===Number(args.driverId):true)&&dayKey(e.at)>=from&&dayKey(e.at)<=to).forEach(e=>{const d=st.drivers.find(x=>x.id===e.driverId)||{};rows.push([d.name||e.driverId,d.vehicle||'',dayKey(e.at),{start:'Start',pause:'Pause',resume:'Weiter',end:'Ende'}[e.type]||e.type,fmtDateTime(e.at)])});return {csv:'\uFEFF'+rows.map(r=>r.map(c=>'"'+String(c).replace(/"/g,'""')+'"').join(';')).join('\n'),filename:'arbeitszeiten-'+from+'_'+to+'.csv'}}
     if(action==='exportCsv') return {csv:'\uFEFFFahrer;Datum;Ereignis\n',filename:'arbeitszeiten-'+args.month+'.csv'};
     return {ok:true};
   }
@@ -111,7 +114,8 @@ function workedMs(events, driverId, fromMs, now){
   return total;
 }
 function initials(name){ return String(name||'?').split(/\s+/).map(w=>w[0]||'').join('').slice(0,2).toUpperCase(); }
-function avatar(d){ return `<span class="avatar" style="background:${esc(d.color||'#f2b705')}">${esc(initials(d.name))}</span>`; }
+const AVATARS={car:'🚕',crown:'👑',star:'⭐',sun:'☀️',moon:'🌙',shield:'🛡️',zap:'⚡',flag:'🏁',compass:'🧭',anchor:'⚓',heart:'❤️',rocket:'🚀',gem:'💎',flame:'🔥'};
+function avatar(d){const c=esc(d.color||'#f2b705');return `<span class="avatar avatar3d" style="background:radial-gradient(circle at 30% 25%,#ffffffcc,transparent 38%),linear-gradient(145deg,${c},#111827)" title="${esc(d.name||'')}">${AVATARS[d.avatar]||esc(initials(d.name))}<small>${esc(initials(d.name))}</small></span>`;}
 function installHelp(appName){
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   if(standalone) return '';
@@ -133,7 +137,7 @@ async function loadAll(){
     render();
   }catch(e){ error=e.message; render(); }
 }
-async function refresh(){ if(token){ state=validateState(await api('state',{token})); } boot=validateBootstrap(await api('bootstrap')); render(); }
+async function refresh(){const oldOrders=state?state.orders.filter(o=>o.status==='offen').length:0,oldMsgs=state?state.messages.length:0; if(token){ state=validateState(await api('state',{token})); } boot=validateBootstrap(await api('bootstrap')); if(state&&'Notification' in window&&Notification.permission==='granted'&&(state.orders.filter(o=>o.status==='offen').length>oldOrders||state.messages.length>oldMsgs)){try{new Notification('Taxi-Zentrum',{body:'Neuer Auftrag oder neue Nachricht in der Fahrer App.'})}catch(e){}} render(); }
 async function act(fn, okMsg){
   if(busy) return; busy=true; error=''; notice=''; render();
   try{ const r=await fn(); if(r&&r.ok===false) throw new Error(r.error||'Nicht möglich.'); if(okMsg) notice=okMsg; await refresh(); }
@@ -238,8 +242,8 @@ function renderNow(){
   document.title=appName+' · Taxi-Zentrum';
   const meta=document.querySelector('meta[name="apple-mobile-web-app-title"]'); if(meta) meta.content=appName;
   const unread=isAdmin?state.messages.filter(m=>m.direction==='an_dispo'&&!m.readByAdmin).length
-    :state.messages.filter(m=>m.direction==='von_dispo'&&!m.readByDriver).length;
-  const tabs=[['start','Start'],['karte','Karte'],['auftraege','Aufträge'],['kalender','Kalender'],['dispo','Dispo'],['admin','Admin'],['profil','Profil']]
+    :state.messages.filter(m=>(m.direction==='von_dispo'&&!m.readByDriver)||m.direction==='gruppe').length;
+  const tabs=[['start','⌂ Start'],['karte','🗺 Karte'],['auftraege','🚕 Aufträge'],['kalender','🗓 Kalender'],['dispo','💬 Chat'],['admin','⚙ Admin'],['profil','👤 Profil']]
     .filter(t=>t[0]!=='admin'||isAdmin);
   let body='';
   if(tab==='start') body=startTab();
@@ -331,6 +335,9 @@ window.createOrder=()=>{clearDrafts(['oTitle','oDriver','oPickup','oFrom','oTo',
   title:document.getElementById('oTitle').value,pickupAt:document.getElementById('oPickup').value,
   fromPlace:document.getElementById('oFrom').value,toPlace:document.getElementById('oTo').value,
   details:document.getElementById('oDetails').value}),'Auftrag gesendet.');};
+function monthShiftRows(y,m){const labels={start:'Start',pause:'Pause',resume:'Weiter',end:'Ende'};const ev=state.events.filter(e=>e.driverId===state.me.id&&dayKey(e.at).startsWith(y+'-'+String(m+1).padStart(2,'0')));if(!ev.length)return '<p class="muted">Keine Schichten in diesem Monat.</p>';const by={};ev.forEach(e=>{(by[dayKey(e.at)]=by[dayKey(e.at)]||[]).push(e)});return '<table><tr><th>Tag</th><th>Zeiten</th><th>Arbeitszeit</th></tr>'+Object.keys(by).sort().map(day=>`<tr><td><b>${day.slice(8)}.${day.slice(5,7)}.</b></td><td>${by[day].map(e=>labels[e.type]+' '+fmtTime(e.at)).join(' · ')}</td><td>${fmtDur(workedMs(state.events,state.me.id,new Date(day+'T00:00:00').getTime(),Math.min(Date.now(),new Date(day+'T23:59:59').getTime())))}</td></tr>`).join('')+'</table>'}
+window.exportOwn=async function(range){const now=new Date();let from,to=dayKey(Date.now());if(range==='month'){from=calCursor.y+'-'+String(calCursor.m+1).padStart(2,'0')+'-01';to=dayKey(new Date(calCursor.y,calCursor.m+1,0).getTime())}else{const d=new Date(now);d.setFullYear(d.getFullYear()-(range==='2years'?2:1));from=dayKey(d.getTime())}try{const r=await api('exportCsv',{token,driverId:state.me.id,from,to,month:from.slice(0,7)});const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([r.csv],{type:'text/csv;charset=utf-8'}));a.download=r.filename;a.click()}catch(e){error=e.message;render()}};
+window.printMonth=function(){const w=window.open('','_blank');if(!w){alert('Pop-up erlauben oder CSV exportieren.');return}w.document.write('<title>Schichten '+esc(state.me.name)+'</title><style>body{font-family:Arial;padding:24px}table{width:100%;border-collapse:collapse}td,th{border:1px solid #ccc;padding:8px;text-align:left}</style><h1>Taxi-Zentrum · Schichten</h1><p>'+esc(state.me.name)+' · '+esc(state.me.vehicle||'')+'</p>'+monthShiftRows(calCursor.y,calCursor.m));w.document.close();w.focus();w.print()};
 function calendarTab(){
   const now=new Date(); if(!calCursor) calCursor={y:now.getFullYear(),m:now.getMonth()};
   const first=new Date(calCursor.y,calCursor.m,1), offset=(first.getDay()+6)%7;
@@ -342,11 +349,16 @@ function calendarTab(){
   for(let i=1;i<=days;i++){
     const day=`${calCursor.y}-${String(calCursor.m+1).padStart(2,'0')}-${String(i).padStart(2,'0')}`;
     const vacs=vacOn(day);
-    cells+=`<button class="${vacs.length?'vac':''} ${day===dayKey(Date.now())?'today':''}" title="${esc(vacs.map(v=>v.driverName+' '+KIND[v.kind]).join(', '))}"><b>${i}</b>${vacs.length?`<br><small>${esc(vacs.map(v=>v.driverName).join(', '))}</small>`:''}</button>`;
+    const worked=workedMs(state.events,state.me.id,new Date(day+'T00:00:00').getTime(),Math.min(Date.now(),new Date(day+'T23:59:59').getTime()));cells+=`<button class="${vacs.length?'vac':''} ${day===dayKey(Date.now())?'today':''} ${worked?'worked':''}" title="${esc(vacs.map(v=>v.driverName+' '+KIND[v.kind]).join(', '))}"><b>${i}</b>${worked?`<br><small>● ${fmtDur(worked)}</small>`:''}${vacs.length?`<br><small>${esc(vacs.map(v=>v.driverName).join(', '))}</small>`:''}</button>`;
   }
   return `<h2>Kalender · Urlaub & Ferien</h2><section class="card">
     <div class="row between"><button class="btn ghost small" onclick="moveCal(-1)">‹</button><b>${esc(monthName)}</b><button class="btn ghost small" onclick="moveCal(1)">›</button></div>
     <div class="cal" style="margin-top:12px">${cells}</div></section>
+    <section class="card"><h3>Meine Schichten · ${esc(monthName)}</h3>${monthShiftRows(calCursor.y,calCursor.m)}
+    <p><b>Monat gesamt: ${fmtDur(workedMs(state.events,state.me.id,new Date(calCursor.y,calCursor.m,1).getTime(),Math.min(Date.now(),new Date(calCursor.y,calCursor.m+1,1).getTime())))}</b> inkl. Pausenübersicht oben.</p>
+    <div class="grid"><button class="btn dark" onclick="exportOwn('month')">Monat CSV</button><button class="btn ghost" onclick="printMonth()">Monat drucken / PDF</button>
+    <button class="btn ghost" onclick="exportOwn('2years')">2 Jahre CSV</button><button class="btn ghost" onclick="exportOwn('year')">1 Jahr CSV</button></div>
+    <p class="muted">Export max. 2 Jahre. Drucken öffnet die Druckansicht des Handys/PC (als PDF speichern möglich).</p></section>
     <section class="card"><h3>Urlaub / Ferien beantragen</h3>
     <label class="label">Von</label><input class="input" id="vFrom" type="date" value="${dayKey(Date.now())}">
     <label class="label">Bis</label><input class="input" id="vTo" type="date" value="${dayKey(Date.now())}">
@@ -365,24 +377,29 @@ window.createVacation=()=>{clearDrafts(['vFrom','vTo','vKind','vNote']);return a
 window.decideVacation=(id,action)=>act(()=>api('vacationDecide',{token,id,action}),'Gespeichert.');
 function dispoTab(){
   const isAdmin=state.me.isAdmin===1;
+  const modeBar=`<div class="segmented"><button class="${chatMode==='dispo'?'on':''}" onclick="chatMode='dispo';render()">Dispo</button><button class="${chatMode==='gruppe'?'on':''}" onclick="chatMode='gruppe';chatDriver=null;render()">👥 Gruppenchat</button></div>`;
+  if(chatMode==='gruppe') return modeBar+chatView(0,true);
   if(isAdmin&&!chatDriver){
-    return `<h2>Nachrichten der Fahrer</h2>${state.drivers.filter(d=>d.active&&!d.isAdmin).map(d=>{
+    return modeBar+`<h2>Nachrichten der Fahrer</h2>${state.drivers.filter(d=>d.active&&!d.isAdmin).map(d=>{
       const mine=state.messages.filter(m=>m.driverId===d.id), last=mine[mine.length-1];
       const unread=mine.filter(m=>m.direction==='an_dispo'&&!m.readByAdmin).length;
       return `<button class="driver" style="width:100%;margin:8px 0" onclick="openChat(${d.id})">${avatar(d)}<span>${esc(d.name)}<br><small class="muted">${last?esc(last.text||'Bild'):'Keine Nachrichten'}</small></span><span class="spacer"></span>${unread?`<span class="badge">${unread}</span>`:''}</button>`;
     }).join('')}`;
   }
-  const target=isAdmin?chatDriver:state.me.id;
+  return modeBar+chatView(isAdmin?chatDriver:state.me.id,false);
+}
+function chatView(target,group){
+  const isAdmin=state.me.isAdmin===1;
   const partner=state.drivers.find(d=>d.id===target);
-  const msgs=state.messages.filter(m=>m.driverId===target);
-  setTimeout(()=>{api('messageRead',{token,driverId:isAdmin?target:undefined}).catch(()=>{});},300);
-  return `${isAdmin?`<button class="btn ghost small" onclick="chatDriver=null;render()">‹ Fahrerliste</button>`:''}
-  <h2>${isAdmin?'Chat mit '+esc(partner?partner.name:''):'Nachricht an die Dispo'}</h2>
+  const msgs=group?state.messages.filter(m=>m.direction==='gruppe'||Number(m.driverId)===0):state.messages.filter(m=>m.driverId===target&&m.direction!=='gruppe');
+  if(!group)setTimeout(()=>{api('messageRead',{token,driverId:isAdmin?target:undefined}).catch(()=>{});},300);
+  return `${isAdmin&&!group?`<button class="btn ghost small" onclick="chatDriver=null;render()">‹ Fahrerliste</button>`:''}
+  <h2>${group?'Gruppenchat · alle Fahrer + Admin':isAdmin?'Chat mit '+esc(partner?partner.name:''):'Nachricht an die Dispo'}</h2>
   <section class="card">${msgs.length?msgs.map(m=>{
-    const mine=isAdmin?m.direction==='von_dispo':m.direction==='an_dispo';
-    return `<div class="msg ${mine?'mine':''}">${m.kind==='scan'?'<span class="pill">Dokument-Scan</span>':m.kind==='bild'?'<span class="pill gray">Bild</span>':''}${m.imageUrl?`<img src="${m.imageUrl}" alt="Gesendetes Bild">`:''}${esc(m.text)}<div class="muted" style="font-size:12px;margin-top:5px">${fmtDateTime(m.createdAt)}</div></div>`;
+    const mine=group?Number(m.senderId)===state.me.id||m.driverName===state.me.name:isAdmin?m.direction==='von_dispo':m.direction==='an_dispo';
+    return `<div class="msg ${mine?'mine':''}">${m.kind==='scan'?'<span class="pill">Dokument-Scan</span>':m.kind==='bild'?'<span class="pill gray">Bild</span>':''}${m.imageUrl?`<img src="${m.imageUrl}" alt="Gesendetes Bild">`:''}${group?'<b>'+esc(m.driverName||'Fahrer')+'</b><br>':''}${esc(m.text)}<div class="muted" style="font-size:12px;margin-top:5px">${fmtDateTime(m.createdAt)}</div></div>`;
   }).join(''):'<p class="muted">Noch keine Nachrichten.</p>'}
-  ${pendingImage?`<div class="ok">Bild bereit: ${pendingImage.scan?'Dokument-Scan':'Foto'}<br><img src="${pendingImage.previewUrl}" style="max-width:100%;border-radius:14px;margin-top:8px"><br><button class="btn ghost small" onclick="pendingImage=null;render()">Bild verwerfen</button></div>`:''}
+  ${pendingImage?`<div class="ok">Bild bereit: ${pendingImage.scan?'Dokument-Scan (gerade gezogen)':'Foto'}<br>${pendingImage.pdfUrl?`<a class="btn dark small" href="${pendingImage.pdfUrl}" download="dokument-scan.pdf">PDF herunterladen</a><br>`:''}<img src="${pendingImage.previewUrl}" style="max-width:100%;border-radius:14px;margin-top:8px"><br><button class="btn ghost small" onclick="pendingImage=null;render()">Bild verwerfen</button></div>`:''}
   <div class="grid" style="margin:12px 0">
     <button class="btn ghost" onclick="document.getElementById('scanFile').click()">📷 Dokument scannen</button>
     <button class="btn ghost" onclick="document.getElementById('galleryFile').click()">🖼 Bild aus Galerie</button>
@@ -390,7 +407,7 @@ function dispoTab(){
   <input id="scanFile" type="file" accept="image/*" capture="environment" hidden onchange="chooseImage(this,true)">
   <input id="galleryFile" type="file" accept="image/*" hidden onchange="chooseImage(this,false)">
   <div class="quicktexts">${['Bin unterwegs.','Bin angekommen.','Kunde aufgenommen.','Bitte Rückruf.'].map(t=>`<button class="btn ghost small" onclick="quickText('${t}')">${t}</button>`).join('')}</div>
-  <label class="label">Nachricht</label><textarea class="input" id="msgText" rows="3" placeholder="Text an die Dispo …"></textarea>
+  <label class="label">Nachricht</label><textarea class="input" id="msgText" rows="3" placeholder="${group?'Nachricht an alle …':'Text an die Dispo …'}"></textarea>
   <button class="btn" style="width:100%;margin-top:12px" ${busy?'disabled':''} onclick="sendMessage()">Senden</button></section>`;
 }
 window.openChat=id=>{chatDriver=id;render();};
@@ -403,20 +420,26 @@ window.chooseImage=async function(input,scan){
 async function prepareImage(file,scan){
   const url=URL.createObjectURL(file);
   const img=await new Promise((resolve,reject)=>{const i=new Image();i.onload=()=>resolve(i);i.onerror=reject;i.src=url;});
-  const max=scan?2200:1600, scale=Math.min(1,max/Math.max(img.naturalWidth,img.naturalHeight));
-  const canvas=document.createElement('canvas'); canvas.width=Math.round(img.naturalWidth*scale); canvas.height=Math.round(img.naturalHeight*scale);
-  canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
-  const blob=await new Promise(r=>canvas.toBlob(r,'image/jpeg',0.85));
-  const dataUrl=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(blob);});
-  return {dataBase64:String(dataUrl).split(',')[1],mimeType:'image/jpeg',previewUrl:dataUrl,scan};
+  if(!scan){const max=1600,scale=Math.min(1,max/Math.max(img.naturalWidth,img.naturalHeight));const c=document.createElement('canvas');c.width=Math.round(img.naturalWidth*scale);c.height=Math.round(img.naturalHeight*scale);c.getContext('2d').drawImage(img,0,0,c.width,c.height);return canvasImage(c,false);}
+  scanEditor={img,corners:detectCorners(img)}; renderScanner(); return new Promise(resolve=>{scanEditor.resolve=resolve;});
 }
+function canvasImage(canvas,scan){return new Promise(resolve=>canvas.toBlob(async blob=>{const r=new FileReader();r.onload=()=>resolve({dataBase64:String(r.result).split(',')[1],mimeType:'image/jpeg',previewUrl:r.result,scan,pdfUrl:scan?makePdfUrl(canvas):null});r.readAsDataURL(blob);},'image/jpeg',0.88));}
+function detectCorners(img){const w=320,h=Math.max(1,Math.round(320*img.naturalHeight/img.naturalWidth));const c=document.createElement('canvas');c.width=w;c.height=h;const x=c.getContext('2d');x.drawImage(img,0,0,w,h);const d=x.getImageData(0,0,w,h).data;let pts=[];for(let j=0;j<h;j+=2)for(let i=0;i<w;i+=2){const p=(j*w+i)*4,g=(d[p]+d[p+1]+d[p+2])/3;if(g<185)pts.push([i/w,j/h]);}if(pts.length<80)return [[.06,.06],[.94,.06],[.94,.94],[.06,.94]];
+ const pick=f=>pts.reduce((a,p)=>f(p)<f(a)?p:a,pts[0]);return [pick(p=>p[0]+p[1]),pick(p=>p[1]-p[0]),pick(p=>-(p[0]+p[1])),pick(p=>p[0]-p[1])].map(p=>[Math.min(.98,Math.max(.02,p[0])),Math.min(.98,Math.max(.02,p[1]))]);}
+function renderScanner(){const e=scanEditor;if(!e)return;$app.innerHTML=`<main class="scanner"><h2>Dokumentenscanner</h2><p>Ecken auf die Dokumentkanten ziehen. Dann gerade ziehen + Kontrast.</p><div class="scan-stage" id="scanStage"><img src="${e.img.src}"><svg viewBox="0 0 100 100" preserveAspectRatio="none"><polygon points="${e.corners.map(p=>p[0]*100+','+p[1]*100).join(' ')}"/></svg>${e.corners.map((p,i)=>`<button class="corner" style="left:${p[0]*100}%;top:${p[1]*100}%" data-corner="${i}" aria-label="Ecke ${i+1}"></button>`).join('')}</div><div class="grid"><button class="btn ghost" onclick="cancelScan()">Abbrechen</button><button class="btn" onclick="applyScan()">Gerade ziehen</button></div></main>`;
+ document.querySelectorAll('.corner').forEach(b=>{b.onpointerdown=ev=>{b.setPointerCapture(ev.pointerId);const stage=document.getElementById('scanStage');const move=m=>{const r=stage.getBoundingClientRect();e.corners[+b.dataset.corner]=[Math.min(1,Math.max(0,(m.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(m.clientY-r.top)/r.height))];renderScanner();};b.onpointermove=move;b.onpointerup=()=>b.onpointermove=null;};});}
+window.cancelScan=()=>{scanEditor=null;render();};
+window.applyScan=async function(){const e=scanEditor,img=e.img,W=1240,H=1754,out=document.createElement('canvas');out.width=W;out.height=H;const ctx=out.getContext('2d'),src=document.createElement('canvas');src.width=img.naturalWidth;src.height=img.naturalHeight;src.getContext('2d').drawImage(img,0,0);const sd=src.getContext('2d').getImageData(0,0,src.width,src.height),od=ctx.createImageData(W,H),cs=e.corners.map(p=>[p[0]*(src.width-1),p[1]*(src.height-1)]);
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){const u=x/(W-1),v=y/(H-1),top=[cs[0][0]+(cs[1][0]-cs[0][0])*u,cs[0][1]+(cs[1][1]-cs[0][1])*u],bot=[cs[3][0]+(cs[2][0]-cs[3][0])*u,cs[3][1]+(cs[2][1]-cs[3][1])*u],sx=Math.round(top[0]+(bot[0]-top[0])*v),sy=Math.round(top[1]+(bot[1]-top[1])*v),si=(sy*src.width+sx)*4,oi=(y*W+x)*4;for(let k=0;k<3;k++){let val=sd.data[si+k];val=Math.max(0,Math.min(255,(val-128)*1.28+138));od.data[oi+k]=val;}od.data[oi+3]=255;}
+ ctx.putImageData(od,0,0);const result=await canvasImage(out,true);scanEditor=null;e.resolve(result);};
+function makePdfUrl(canvas){const jpeg=canvas.toDataURL('image/jpeg',0.88).split(',')[1],bin=atob(jpeg);let stream='';for(let i=0;i<bin.length;i++)stream+=bin[i];const objs=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [3 0 R] /Count 1 >>','<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>','<< /Type /XObject /Subtype /Image /Width '+canvas.width+' /Height '+canvas.height+' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '+bin.length+' >>\nstream\n'+stream+'\nendstream','<< /Length 44 >>\nstream\nq 595 0 0 842 0 0 cm /Im1 Do Q\nendstream'];let pdf='%PDF-1.4\n',off=[];objs.forEach((o,i)=>{off[i]=pdf.length;pdf+=(i+1)+' 0 obj\n'+o+'\nendobj\n'});const xref=pdf.length;pdf+='xref\n0 6\n0000000000 65535 f \n'+off.map(o=>String(o).padStart(10,'0')+' 00000 n ').join('\n')+'\ntrailer << /Size 6 /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF';const bytes=new Uint8Array(pdf.length);for(let i=0;i<pdf.length;i++)bytes[i]=pdf.charCodeAt(i)&255;return URL.createObjectURL(new Blob([bytes],{type:'application/pdf'}));}
 window.sendMessage=function(){
   const text=document.getElementById('msgText').value;
   const image=pendingImage?{dataBase64:pendingImage.dataBase64,mimeType:pendingImage.mimeType}:undefined;
   const scan=!!(pendingImage&&pendingImage.scan);
-  const driverId=state.me.isAdmin?chatDriver:undefined;
+  const driverId=state.me.isAdmin?chatDriver:undefined; const group=chatMode==='gruppe';
   pendingImage=null; clearDrafts(['msgText']);
-  act(()=>api('messageSend',{token,driverId,text,image,scan}),(image?'Bild':'Nachricht')+' gesendet.');
+  act(()=>api('messageSend',{token,driverId,group,text,image,scan}),(image?'Bild':'Nachricht')+' gesendet.');
 };
 
 let mapHandle=null,map3d=false,mapFollow=true,mapSelected=null,mapZoom=14;
@@ -424,8 +447,9 @@ function freshLocations(){const now=Date.now();return state.locations.filter(l=>
 function speedKmh(l){return l&&l.speed!=null&&isFinite(l.speed)?Math.max(0,Math.round(l.speed*3.6)):null;}
 function trafficLabel(l){const v=speedKmh(l);if(v===null)return 'Verkehr unbekannt';if(v<8)return 'Stau / steht';if(v<25)return 'Zähflüssig';return 'Fließt';}
 function mapTab(){
-  const fresh=freshLocations();
-  const rows=state.drivers.filter(d=>d.active).map(d=>{
+  const isAdmin=state.me.isAdmin===1;
+  const fresh=freshLocations().filter(l=>isAdmin||l.driverId===state.me.id);
+  const rows=state.drivers.filter(d=>d.active&&(isAdmin||d.id===state.me.id)).map(d=>{
     const l=fresh.find(x=>x.driverId===d.id),st=statusOf(state.events,d.id),v=speedKmh(l);
     return `<button class="map-driver ${mapSelected===d.id?'sel':''}" onclick="focusDriver(${d.id})"><span class="taxi-car" style="background:${esc(d.color||'#f2b705')}">🚕</span><span class="map-driver-main"><b>${esc(d.name)}</b><small>${esc(d.vehicle||'')} · ${esc(st.label)}</small><small>${l?trafficLabel(l)+(v!==null?' · '+v+' km/h':'')+' · vor '+Math.max(0,Math.round((Date.now()-l.updatedAt)/1000))+' Sek.':'Kein Live-Standort'}</small></span><b class="map-speed">${v!==null?v+'<small> km/h</small>':'–'}</b></button>
     ${l?`<div class="map-actions"><a target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}&travelmode=driving">🧭 Google Navigation</a><a target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=map&center=${l.lat},${l.lng}&zoom=16&basemap=roadmap&layer=traffic">🚦 Verkehr/Stau</a></div>`:''}`;
@@ -439,7 +463,9 @@ function mapTab(){
     <button class="map-tool ${mapFollow?'on':''}" onclick="mapFollow=!mapFollow;render()">Folgen</button>
     <a class="map-tool" target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=map&center=${fresh[0]?fresh[0].lat+','+fresh[0].lng:'50.627,7.022'}&zoom=13&basemap=roadmap&layer=traffic">🚦 Verkehr</a></div>
     <div class="map-viewport ${map3d?'is-3d':''}"><div id="liveMap"></div><div id="mapFallback" class="map-fallback" hidden>Karte lädt … Fahrerliste bleibt verfügbar.</div></div>
-    <div class="traffic-legend"><span><i class="dot red"></i>Stau &lt;8 km/h</span><span><i class="dot yellow"></i>Zäh &lt;25</span><span><i class="dot green"></i>Fließt</span><span>Live nur in Schicht</span></div>
+    <div class="traffic-legend"><span><i class="dot red"></i>Stau &lt;8 km/h</span><span><i class="dot yellow"></i>Zäh &lt;25</span><span><i class="dot green"></i>Fließt</span><span>Live nur in Schicht</span><span>${state.me.isAdmin?'Admin sieht alle Fahrer':'Fahrer sehen nur sich selbst – Datenschutz'}</span></div>
+    <div class="traffic-tools"><a class="map-tool" target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=map&center=50.627,7.022&zoom=12&basemap=roadmap&layer=traffic">🚦 Stau/Unfall Google Verkehr</a>
+    ${state.me.blitzer?'<a class="map-tool" target="_blank" rel="noopener" href="https://www.blitzer.de/">📸 Blitzer.de (eigenes Konto)</a><span class="muted">Admin-Freigabe aktiv. Kein geteiltes Passwort. Während der Fahrt keine Blitzer-App bedienen/nutzen (§ 23 StVO).</span>':'<span class="muted">📸 Blitzer-Bereich nur mit Admin-Freigabe je Fahrer. Kein Account-/Passwort-Teilen.</span>'}</div>
   </section><aside class="map-list"><h3>Fahrerliste</h3>${rows}</aside></div>`;
 }
 async function loadMapAssets(){
@@ -453,7 +479,7 @@ async function loadMapAssets(){
 async function initLiveMap(){
   const el=document.getElementById('liveMap');if(!el)return;
   const fresh=freshLocations();
-  const places=fresh.map(l=>{const d=state.drivers.find(x=>x.id===l.driverId)||{};return{label:(d.name||'Fahrer')+' · '+(speedKmh(l)??'–')+' km/h',lat:Number(l.lat),lng:Number(l.lng),driverId:l.driverId};});
+  const places=fresh.filter(l=>state.me.isAdmin||l.driverId===state.me.id).map(l=>{const d=state.drivers.find(x=>x.id===l.driverId)||{};return{label:(d.name||'Fahrer')+' · '+(speedKmh(l)??'–')+' km/h',lat:Number(l.lat),lng:Number(l.lng),driverId:l.driverId};});
   try{
     await loadMapAssets();
     if(mapHandle&&mapHandle.destroy)mapHandle.destroy();
@@ -486,7 +512,7 @@ function adminTab(){
   <label class="label">Monat exportieren</label><input class="input" id="exportMonth" type="month" value="${month}">
   <button class="btn dark" style="width:100%;margin-top:12px" onclick="exportCsv()">CSV für Google Sheets herunterladen</button></section>
   <section class="card"><h3>Fahrer & PINs</h3>
-  ${state.drivers.map(d=>`<div class="row between" style="padding:9px 0">${avatar(d)}<span style="flex:1"><b>${esc(d.name)}</b><br><small class="muted">${esc(d.vehicle||'')} · PIN ${d.pin?'gesetzt':'fehlt'} · ${d.active?'aktiv':'inaktiv'}${d.isAdmin?' · Admin':''}</small></span>
+  ${state.drivers.map(d=>`<div class="row between" style="padding:9px 0">${avatar(d)}<span style="flex:1"><b>${esc(d.name)}</b><br><small class="muted">${esc(d.vehicle||'')} · PIN ${d.pin?'gesetzt':'fehlt'} · ${d.active?'aktiv':'inaktiv'}${d.blitzer?' · Blitzer frei':''}${d.isAdmin?' · Admin':''}</small></span>
     <button class="btn ghost small" onclick="editDriver(${d.id})">Ändern</button></div>`).join('')}
   <div id="driverForm">${driverForm(null)}</div></section>`;
 }
@@ -494,7 +520,11 @@ function driverForm(d){
   return `<h3>${d?'Fahrer ändern':'Neuer Fahrer'}</h3>
   <input type="hidden" id="dId" value="${d?d.id:''}">
   <label class="label">Name</label><input class="input" id="dName" value="${esc(d?d.name:'')}">
-  <label class="label">Wagen</label><input class="input" id="dVehicle" value="${esc(d?d.vehicle||'':'')}">
+  <label class="label">Fahrzeugnummer (Disponent vergibt)</label><select class="input" id="dVehicleNumber"><option value="">– keine –</option>${[1,2,3,4,5,6,7,8,9,10,11,12].map(n=>`<option value="${n}" ${d&&(Number(d.vehicleNumber)===n||d.vehicle==='Wagen '+n)?'selected':''}>Wagen ${n}</option>`).join('')}</select>
+  <label class="label">Wagen Zusatz</label><input class="input" id="dVehicle" value="${esc(d?d.vehicle||'':'')}" placeholder="z. B. Wagen 5 · KTS/RE">
+  <label class="label">Farbe</label><select class="input" id="dColor">${COLORS.map(c=>`<option value="${c}" ${d&&d.color===c?'selected':''}>${c}</option>`).join('')}</select>
+  <label class="label">Avatar / 3D-Symbol</label><select class="input" id="dAvatar">${Object.keys(AVATARS).map(a=>`<option value="${a}" ${d&&d.avatar===a?'selected':''}>${AVATARS[a]} ${a}</option>`).join('')}</select>
+  <label class="label">Blitzer-Bereich freigeben</label><select class="input" id="dBlitzer"><option value="0" ${!d||!d.blitzer?'selected':''}>Nein</option><option value="1" ${d&&d.blitzer?'selected':''}>Ja – nur Link, eigenes Konto</option></select>
   <label class="label">Geschlecht</label><select class="input" id="dGender"><option value="m" ${d&&d.gender==='m'?'selected':''}>Männlich</option><option value="w" ${d&&d.gender==='w'?'selected':''}>Weiblich</option></select>
   <label class="label">Neue PIN (leer = alte bleibt)</label><input class="input" id="dPin" inputmode="numeric" autocomplete="off" placeholder="4–8 Ziffern">
   <label class="label">Aktiv</label><select class="input" id="dActive"><option value="1" ${!d||d.active?'selected':''}>Ja</option><option value="0" ${d&&!d.active?'selected':''}>Nein</option></select>
@@ -503,7 +533,7 @@ function driverForm(d){
 }
 window.editDriver=id=>{const d=state.drivers.find(x=>x.id===id);document.getElementById('driverForm').innerHTML=driverForm(d);document.getElementById('driverForm').scrollIntoView({behavior:'smooth'});};
 window.saveDriver=()=>act(()=>api('driverSave',{token,id:document.getElementById('dId').value?Number(document.getElementById('dId').value):null,
-  name:document.getElementById('dName').value,vehicle:document.getElementById('dVehicle').value,
+  name:document.getElementById('dName').value,vehicle:document.getElementById('dVehicle').value||(document.getElementById('dVehicleNumber').value?'Wagen '+document.getElementById('dVehicleNumber').value:''),vehicleNumber:document.getElementById('dVehicleNumber').value?Number(document.getElementById('dVehicleNumber').value):null,color:document.getElementById('dColor').value,avatar:document.getElementById('dAvatar').value,blitzer:Number(document.getElementById('dBlitzer').value),
   gender:document.getElementById('dGender').value,pin:document.getElementById('dPin').value,
   active:Number(document.getElementById('dActive').value),isAdmin:0}),'Fahrer gespeichert.');
 window.exportCsv=async function(){
@@ -515,11 +545,17 @@ function profileTab(appName){
   const me=state.me;
   return `<h2>Profil</h2><section class="card"><div class="row">${avatar(me)}<div><b>${esc(me.name)}</b><br><span class="muted">${esc(me.vehicle||'')} · ${esc(appName)}</span></div></div>
   <h3>Farbe</h3><div class="row" style="flex-wrap:wrap">${COLORS.map(c=>`<button aria-label="Farbe ${c}" onclick="saveProfile('${c}')" style="width:44px;height:44px;border-radius:50%;border:${me.color===c?'4px solid #171717':'1px solid #ddd'};background:${c}"></button>`).join('')}</div>
-  <h3>Symbol</h3><div class="row" style="flex-wrap:wrap">${[['car','🚕'],['star','⭐'],['sun','☀️'],['moon','🌙'],['shield','🛡️'],['zap','⚡'],['flag','🏁'],['compass','🧭']].map(a=>`<button class="btn ghost small" onclick="saveAvatar('${a[0]}')" aria-label="Symbol ${a[0]}">${a[1]}</button>`).join('')}</div>
+  <h3>Symbol</h3><div class="row" style="flex-wrap:wrap">${Object.entries(AVATARS).map(a=>`<button class="btn ghost small" onclick="saveAvatar('${a[0]}')" aria-label="Symbol ${a[0]}">${a[1]}</button>`).join('')}</div>
   <p class="muted">App-Version ${(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.VERSION)||'1.3.0'}${backendVersion?' · Backend '+esc(backendVersion):''} · ${lastSync?'Zuletzt synchronisiert '+fmtTime(lastSync)+' Uhr':'Noch nicht synchronisiert'} · Updates kommen automatisch über Internet, gleicher Link.</p>
   <button class="btn ghost" onclick="checkUpdate()">Jetzt auf Update prüfen</button></section>
+  <section class="card"><h3>Live-Hintergrund & Mitteilungen</h3>
+  <p><b>Ehrlich:</b> Eine Web-App/PWA darf auf iPhone/Android GPS nicht dauerhaft im geschlossenen Hintergrund senden. Live geht zuverlässig nur bei offener App während der Schicht; Bildschirm anlassen hilft. Für echtes Hintergrund-Tracking wäre eine native App mit Standort „Immer erlauben“ nötig.</p>
+  <div class="grid"><button class="btn dark" onclick="enableNotifications()">Mitteilungen erlauben</button><button class="btn ghost" onclick="keepAwake()">Bildschirm anlassen</button></div>
+  <p class="muted">Datenschutz: Standort nur Schicht, Pause/Ende löscht Position. Fahrer sehen andere Fahrer nicht auf der Karte; nur Admin/Dispo.</p></section>
   ${installHelp(appName)}`;
 }
+window.enableNotifications=async function(){if(!('Notification' in window)){error='Mitteilungen auf diesem Gerät nicht verfügbar.';render();return}const p=await Notification.requestPermission();notice=p==='granted'?'Mitteilungen erlaubt. Neue Aufträge/Nachrichten werden gemeldet, wenn die App läuft.':'Mitteilungen nicht erlaubt.';render();};
+window.keepAwake=async function(){try{if(navigator.wakeLock){wakeLock=await navigator.wakeLock.request('screen');notice='Bildschirm bleibt an, solange die App offen ist.'}else error='Bildschirm-anlassen wird nicht unterstützt.'}catch(e){error='Bildschirm-anlassen nicht möglich.'}render();};
 window.saveProfile=color=>act(()=>api('profileUpdate',{token,color,avatar:state.me.avatar||'car'}),'Profil gespeichert.');
 window.saveAvatar=avatar=>act(()=>api('profileUpdate',{token,color:state.me.color||'#f2b705',avatar}),'Symbol gespeichert.');
 window.checkUpdate=async function(){

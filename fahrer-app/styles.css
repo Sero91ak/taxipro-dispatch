@@ -1,4 +1,4 @@
-/* Taxi-Zentrum native app v1.6.0 — flat, compact, no boxes/capsules/scrollbar */
+/* Taxi-Zentrum native app v1.7.0 — flat, compact, no boxes/capsules/scrollbar */
 :root{--bg:#f7f7f5;--surface:#fff;--text:#111;--dim:#6e6e73;--line:#e5e5e0;--accent:#f2b705;--green:#1e7a46;--red:#b42318;color-scheme:light}
 *{box-sizing:border-box;scrollbar-width:none!important;-ms-overflow-style:none!important}
 *::-webkit-scrollbar{width:0!important;height:0!important;display:none!important}
@@ -82,7 +82,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 @media(max-width:380px){.nav button{font-size:10px}.grid3{gap:6px}.btn{padding-left:9px;padding-right:9px}}
 @media(prefers-color-scheme:dark){:root{--bg:#000;--surface:#111;--text:#f5f5f2;--dim:#a7a7ad;--line:#2c2c2e;color-scheme:dark}.driver.sel{background:#2a2408}.cal .vac{background:#2a2408}.error{background:#2a120f;color:#ffb4a8}.ok{background:#0d2417;color:#9be3b4}.pinpad button:active{background:#2a2408}}
 
-/* Live map dashboard v1.6.0 */
+/* Live map dashboard v1.7.0 */
 main.wrap:has(.map-dashboard){max-width:1500px;padding-left:0;padding-right:0}
 .map-dashboard{display:grid;grid-template-columns:minmax(0,1fr) 340px;min-height:calc(100dvh - 170px)}
 .map-stage{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(--line)}
@@ -107,3 +107,10 @@ main.wrap:has(.map-dashboard){max-width:1500px;padding-left:0;padding-right:0}
 .taxi-marker span{font-size:12px;margin-left:4px}.taxi-marker.sel{background:var(--accent);color:#111}
 @media(max-width:900px){.map-dashboard{grid-template-columns:1fr;min-height:0}.map-stage{border-right:0}.map-viewport{min-height:52dvh;flex:none;height:52dvh}.map-list{overflow:visible}}
 @media(min-width:901px){main.wrap:has(.map-dashboard){padding-bottom:calc(60px + env(safe-area-inset-bottom))}.map-list{max-height:calc(100dvh - 170px)}}
+
+.avatar3d{position:relative;box-shadow:inset 0 2px 3px #ffffff88,inset 0 -5px 8px #0006,0 4px 10px #0003;font-size:18px}.avatar3d small{position:absolute;right:-3px;bottom:-3px;background:#111;color:#fff;border:1px solid #fff;border-radius:999px;font-size:8px;line-height:1;padding:2px 3px}
+.segmented{display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:12px 0}.segmented button{border:0;background:var(--surface);padding:11px;font-weight:750}.segmented button.on{background:var(--accent)}
+.cal .worked{box-shadow:inset 0 -3px 0 var(--green)}
+.scanner{height:100dvh;max-width:760px;margin:auto;padding:16px;background:var(--surface);overflow:auto}.scan-stage{position:relative;margin:14px 0;background:#111}.scan-stage img{width:100%;max-height:68dvh;object-fit:contain;display:block}.scan-stage svg{position:absolute;inset:0;width:100%;height:100%}.scan-stage polygon{fill:#f2b70533;stroke:#f2b705;stroke-width:1}.corner{position:absolute;width:34px;height:34px;border-radius:50%;border:3px solid #fff;background:var(--accent);transform:translate(-50%,-50%);touch-action:none;box-shadow:0 2px 8px #0008}
+.traffic-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:9px 14px;border-top:1px solid var(--line)}
+@media print{.nav,.top{display:none!important}main.wrap{overflow:visible}}
