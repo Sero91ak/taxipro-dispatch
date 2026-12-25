@@ -23,11 +23,13 @@ Keine Kosten, kein Abo, keine Passwörter im Code. PINs werden nur gehasht im Sh
 - Login mit Name + PIN, Admin-Ersteinrichtung mit einmaligem 8-stelligem Code
 - Schicht Start / Pause / Weiter / Ende mit Sekundentimer
 - Heute / 7 Tage / Monat Arbeitszeiten
-- Aufträge annehmen, erledigen, absagen; Admin erstellt Aufträge
+- Aufträge annehmen, unterwegs, angekommen, Kunde aufgenommen, erledigen, absagen; Admin erstellt Aufträge
 - Kalender mit Urlaub, Ferien, Krank, Frei; Admin genehmigt/lehnt ab
 - Dispo-Chat mit Text, Bild aus Galerie und Dokument scannen (Kamera)
 - Live-Standort nur während laufender Schicht; bei Pause, Schichtende und Abmelden wird die Position gelöscht
 - Admin: wer ist im Dienst, Live-Standorte mit Karten-Link, Fahrer/PINs verwalten, Monats-CSV für Sheets
+- Schnellbereiche, Verbindungs-/Sync-Status, Chat-Schnelltexte und gekennzeichnete Dokument-Scans
+- API-Version 2 mit Vertragsprüfung und Schutz gegen doppelte Speicherung bei Wiederholung
 - Kein Monatslohn
 
 ## Einmalige Einrichtung durch Serhat
@@ -78,3 +80,7 @@ Keine Kosten, kein Abo, keine Passwörter im Code. PINs werden nur gehasht im Sh
 - Internet ist nötig für Login, Stempeln, Nachrichten, Aufträge und Live-Standort.
 - Live-Standort braucht geöffnete App und Standort-Erlaubnis; bei gesperrtem Bildschirm kann das Handy GPS pausieren.
 - Push-Benachrichtigungen sind in dieser kostenlosen GitHub/Apps-Script-Version nicht garantiert.
+
+## Version 1.2.0
+
+Frontend und Backend müssen zusammen aktualisiert werden: `Code.gs` in Apps Script ersetzen, `setup()` ausführen und die bestehende Bereitstellung als neue Version aktualisieren, damit die `/exec`-URL gleich bleibt. Danach Bootstrap, Login, Schicht, Chat/Scan und Live-Standort einmal live testen.

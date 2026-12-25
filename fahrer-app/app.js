@@ -7,16 +7,43 @@ let apiUrl = (window.TAXI_APP_CONFIG && window.TAXI_APP_CONFIG.API_URL) || local
 let token = localStorage.getItem('taxi-token') || '';
 let boot = null, state = null, tab = 'start', selectedDriver = null, pin = '', setupStep = false;
 let chatDriver = null, pendingImage = null, calCursor = null, watchId = null, wakeLock = null, lastLocSent = 0, locStatus = 'aus';
-let busy = false, notice = '', error = '';
+let busy = false, notice = '', error = '', lastSync = 0, backendVersion = '', formDrafts = {};
 
+function requestId(){
+  const a=new Uint8Array(16);
+  if(window.crypto&&crypto.getRandomValues) crypto.getRandomValues(a); else for(let i=0;i<a.length;i++) a[i]=Math.floor(Math.random()*256);
+  return 'req_'+Array.from(a,b=>b.toString(16).padStart(2,'0')).join('');
+}
 async function api(action, args = {}) {
   if (!apiUrl) throw new Error('Backend-URL fehlt. Bitte zuerst Apps Script bereitstellen und URL eintragen.');
-  const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),20000);
-  let res; try{res=await fetch(apiUrl,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action,args}),signal:ctrl.signal});}catch(e){throw new Error('Verbindung zum Server nicht möglich. Internet prüfen und erneut versuchen.');}finally{clearTimeout(timer);}
-  const data = await res.json().catch(() => null);
-  if (!data) throw new Error('Server ist noch nicht richtig bereitgestellt. Bitte Dispo informieren.');
-  if (!data.ok) throw new Error(data.error || 'Serverfehler.');
+  const mutations=['shift','vacationCreate','vacationDecide','orderCreate','orderStatus','messageSend','messageRead','profileUpdate','driverSave'];
+  const payload={action,args:{...args}};
+  if(mutations.includes(action)&&!payload.args.requestId) payload.args.requestId=requestId();
+  const timeout=action==='messageSend'?60000:25000;
+  const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),timeout);
+  let res;
+  try{
+    res=await fetch(apiUrl,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload),signal:ctrl.signal,redirect:'follow',cache:'no-store'});
+  }catch(e){
+    throw new Error(navigator.onLine===false?'Keine Internetverbindung. Bitte Verbindung prüfen und erneut versuchen.':'Verbindung zum Server nicht möglich. Internet prüfen und erneut versuchen.');
+  }finally{clearTimeout(timer);}
+  const text=await res.text().catch(()=>'');
+  let data=null; try{data=JSON.parse(text);}catch(e){}
+  if(!data||typeof data.ok!=='boolean') throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.');
+  if(data.version) backendVersion=data.version;
+  const expected=(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.API_VERSION)||2;
+  if(data.apiVersion&&Number(data.apiVersion)!==Number(expected)) throw new Error('App und Backend passen nicht zusammen. Bitte App neu laden oder Dispo informieren.');
+  if(!data.ok) throw new Error(data.error || 'Serverfehler.');
+  lastSync=Date.now();
   return data.result;
+}
+function validateBootstrap(data){
+  if(!data||!Array.isArray(data.drivers)||typeof data.needsSetup!=='boolean') throw new Error('Backend-Antwort unvollständig. Bitte Dispo informieren.');
+  return data;
+}
+function validateState(data){
+  if(!data||!data.me||!Array.isArray(data.drivers)||!Array.isArray(data.events)||!Array.isArray(data.orders)||!Array.isArray(data.messages)||!Array.isArray(data.vacations)||!Array.isArray(data.locations)) throw new Error('Backend-Antwort unvollständig. Bitte Dispo informieren.');
+  return data;
 }
 function dayKey(t){ return new Date(t).toLocaleDateString('en-CA',{timeZone:'Europe/Berlin'}); }
 function fmtTime(t){ return new Date(t).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Berlin'}); }
@@ -52,15 +79,15 @@ async function loadAll(){
   error='';
   try{
     if(!apiUrl){ renderSetupUrl(); return; }
-    boot = await api('bootstrap');
+    boot = validateBootstrap(await api('bootstrap'));
     if(token){
-      try{ state = await api('state',{token}); }
+      try{ state = validateState(await api('state',{token})); }
       catch(e){ token=''; localStorage.removeItem('taxi-token'); state=null; }
     }
     render();
   }catch(e){ error=e.message; render(); }
 }
-async function refresh(){ if(token){ state=await api('state',{token}); } boot=await api('bootstrap'); render(); }
+async function refresh(){ if(token){ state=validateState(await api('state',{token})); } boot=validateBootstrap(await api('bootstrap')); render(); }
 async function act(fn, okMsg){
   if(busy) return; busy=true; error=''; notice=''; render();
   try{ const r=await fn(); if(r&&r.ok===false) throw new Error(r.error||'Nicht möglich.'); if(okMsg) notice=okMsg; await refresh(); }
@@ -118,19 +145,43 @@ window.submitPin = async function(){
       const r=await api('setupAdmin',{code:window._setupCode,pin});
       if(!r.ok) throw new Error(r.error);
       token=r.token; localStorage.setItem('taxi-token',token); pin=''; setupStep=false;
-      state=await api('state',{token});
+      state=validateState(await api('state',{token}));
     }else{
       if(!selectedDriver) throw new Error('Bitte Namen wählen.');
       if(pin.length<4) throw new Error('Bitte PIN eingeben.');
       const r=await api('login',{driverId:selectedDriver,pin});
       if(!r.ok) throw new Error(r.error);
       token=r.token; localStorage.setItem('taxi-token',token); pin='';
-      state=await api('state',{token});
+      state=validateState(await api('state',{token}));
     }
   }catch(e){ error=e.message; }
   busy=false; render();
 };
+function captureDrafts(){
+  document.querySelectorAll('input[id],textarea[id],select[id]').forEach(el=>{
+    if(el.type!=='file') formDrafts[el.id]=el.value;
+  });
+}
+function restoreDrafts(){
+  Object.entries(formDrafts).forEach(([id,value])=>{
+    const el=document.getElementById(id);
+    if(el&&el.type!=='file'&&document.activeElement!==el) el.value=value;
+  });
+}
+function clearDrafts(ids){ ids.forEach(id=>delete formDrafts[id]); }
 function render(){
+  const active=document.activeElement;
+  const activeId=active&&active.id?active.id:'';
+  const start=active&&typeof active.selectionStart==='number'?active.selectionStart:null;
+  captureDrafts();
+  renderNow();
+  restoreDrafts();
+  if(activeId){
+    const el=document.getElementById(activeId);
+    if(el&&(el.tagName==='TEXTAREA'||el.tagName==='INPUT')){ el.focus({preventScroll:true}); if(start!==null&&el.setSelectionRange) try{el.setSelectionRange(start,start);}catch(e){} }
+  }
+}
+function renderNow(){
   if(!apiUrl){ renderSetupUrl(); return; }
   if(!boot){ $app.innerHTML=`<div class="wrap"><section class="card center"><img class="logo big" src="../icon-192.png" alt="Taxi"><h1>Fahrer App</h1><p class="muted">${error?esc(error):'Verbindung wird aufgebaut …'}</p>${error?'<button class="btn" onclick="loadAll()">Erneut versuchen</button>':'<div class="spinner"></div>'}</section></div>`; return; }
   if(!state){ renderLogin(); return; }
@@ -150,7 +201,7 @@ function render(){
   else if(tab==='profil') body=profileTab(appName);
   $app.innerHTML=`<header class="top"><div class="topin"><img class="logo" src="../icon-192.png" alt="Taxi">
     <div><h1>${esc(appName)}</h1><div class="sub">${esc(me.name)} · ${esc(me.vehicle||'Taxi-Zentrum')}</div></div>
-    <div class="spacer"></div><button class="btn ghost small" onclick="logout()">Abmelden</button></div></header>
+    <div class="spacer"></div><span class="conn ${navigator.onLine===false?'off':''}" title="${lastSync?'Zuletzt synchronisiert '+fmtTime(lastSync)+' Uhr':'Noch nicht synchronisiert'}">${navigator.onLine===false?'Offline':'Online'}</span><button class="btn ghost small" onclick="logout()">Abmelden</button></div></header>
     <main class="wrap">${error?`<div class="error">${esc(error)}</div>`:''}${notice?`<div class="ok">${esc(notice)}</div>`:''}${body}</main>
     <nav class="nav"><div class="navin" style="grid-template-columns:repeat(${tabs.length},1fr)">
     ${tabs.map(t=>`<button class="${tab===t[0]?'on':''}" onclick="goTab('${t[0]}')">${t[1]}${t[0]==='dispo'&&unread?` <span class="badge">${unread}</span>`:''}</button>`).join('')}
@@ -169,7 +220,7 @@ function startTab(){
   const month=workedMs(state.events,me.id,monthStart,now);
   const todayEvents=state.events.filter(e=>e.driverId===me.id&&dayKey(e.at)===dayKey(now));
   const labels={start:'Schicht gestartet',pause:'Pause begonnen',resume:'Pause beendet',end:'Schicht beendet'};
-  const next=state.orders.filter(o=>o.status==='offen'||o.status==='angenommen').slice(0,3);
+  const next=state.orders.filter(o=>['offen','angenommen','unterwegs','angekommen','aufgenommen'].includes(o.status)).slice(0,3);
   return `<section class="card hero"><div class="sub">${esc(st.label)}${st.since?' seit '+fmtTime(st.since)+' Uhr':''}</div>
     <div class="bigtime" id="liveTimer">${fmtDurSec(today)}</div><div>Heute gearbeitet · Sekunden laufen live</div>
     <p>Live-Standort: <b>${st.key==='work'?esc(locStatus):'aus'}</b>${st.key==='work'?' · nur während der Schicht, App offen lassen':''}</p>
@@ -180,28 +231,38 @@ function startTab(){
     </div></section>
     <section class="card"><div class="grid3"><div><b>${fmtDur(today)}</b><br><span class="muted">Heute</span></div>
     <div><b>${fmtDur(week)}</b><br><span class="muted">7 Tage</span></div><div><b>${fmtDur(month)}</b><br><span class="muted">Monat</span></div></div></section>
+    <section class="tiles" aria-label="Schnellbereiche">
+      <button onclick="goTab('auftraege')"><span>🚕</span><b>Aufträge</b><small>${next.length} offen</small></button>
+      <button onclick="goTab('kalender')"><span>🗓️</span><b>Kalender</b><small>Urlaub & Ferien</small></button>
+      <button onclick="goTab('dispo')"><span>💬</span><b>Dispo</b><small>Chat & Scan</small></button>
+      <button onclick="goTab('${state.me.isAdmin?'admin':'profil'}')"><span>${state.me.isAdmin?'📍':'👤'}</span><b>${state.me.isAdmin?'Live & Admin':'Profil'}</b><small>${state.me.isAdmin?'Fahrer im Dienst':'Farbe & Update'}</small></button>
+    </section>
     <section class="card"><h2>Heute gestempelt</h2>${todayEvents.length?todayEvents.map(e=>`<div class="row between"><span>${esc(labels[e.type])}</span><b>${fmtTime(e.at)} Uhr</b></div>`).join(''):'<p class="muted">Noch nichts gestempelt.</p>'}</section>
     <section class="card"><div class="row between"><h2>Nächste Aufträge</h2><button class="btn ghost small" onclick="goTab('auftraege')">Alle</button></div>
     ${next.length?next.map(orderCard).join(''):'<p class="muted">Keine offenen Aufträge.</p>'}</section>`;
 }
-window.shift=type=>act(()=>api('shift',{token,type}), type==='end'?'Schicht beendet. Live-Standort ist aus.':'Gespeichert.');
+window.shift=type=>{if(type==='end'&&!confirm('Schicht wirklich beenden? Live-Standort geht aus.'))return; return act(()=>api('shift',{token,type}), type==='end'?'Schicht beendet. Live-Standort ist aus.':'Gespeichert.');};
 function orderCard(o){
   const driver=state.drivers.find(d=>d.id===o.driverId);
-  const badge=o.status==='offen'?'':o.status==='angenommen'?'green':'gray';
-  return `<article class="card"><div class="row between"><h3 style="margin:0">${esc(o.title)}</h3><span class="pill ${badge}">${esc(o.status)}</span></div>
+  const badge=o.status==='offen'?'':['angenommen','unterwegs','angekommen','aufgenommen'].includes(o.status)?'green':'gray';
+  const statusLabel={offen:'offen',angenommen:'angenommen',unterwegs:'unterwegs',angekommen:'angekommen',aufgenommen:'Kunde aufgenommen',erledigt:'erledigt',abgesagt:'abgesagt'}[o.status]||o.status;
+  return `<article class="card"><div class="row between"><h3 style="margin:0">${esc(o.title)}</h3><span class="pill ${badge}">${esc(statusLabel)}</span></div>
   <p class="muted">${driver?esc(driver.name):'Alle Fahrer'}${o.pickupAt?' · '+esc(fmtDateTime(new Date(o.pickupAt).getTime())):''}</p>
   ${o.fromPlace||o.toPlace?`<p><b>${esc(o.fromPlace||'')}</b> → <b>${esc(o.toPlace||'')}</b></p>`:''}
   ${o.details?`<p>${esc(o.details)}</p>`:''}
   <div class="row" style="flex-wrap:wrap">
   ${o.status==='offen'?`<button class="btn green small" onclick="orderStatus(${o.id},'angenommen')">Annehmen</button>`:''}
-  ${o.status==='angenommen'?`<button class="btn dark small" onclick="orderStatus(${o.id},'erledigt')">Erledigt</button>`:''}
-  ${o.status==='offen'||o.status==='angenommen'?`<button class="btn ghost small" onclick="orderStatus(${o.id},'abgesagt')">Absagen</button>`:''}
+  ${o.status==='angenommen'?`<button class="btn dark small" onclick="orderStatus(${o.id},'unterwegs')">Unterwegs</button>`:''}
+  ${o.status==='unterwegs'?`<button class="btn dark small" onclick="orderStatus(${o.id},'angekommen')">Angekommen</button>`:''}
+  ${o.status==='angekommen'?`<button class="btn dark small" onclick="orderStatus(${o.id},'aufgenommen')">Kunde aufgenommen</button>`:''}
+  ${o.status==='aufgenommen'?`<button class="btn dark small" onclick="orderStatus(${o.id},'erledigt')">Erledigt</button>`:''}
+  ${['offen','angenommen','unterwegs','angekommen'].includes(o.status)?`<button class="btn ghost small" onclick="orderStatus(${o.id},'abgesagt')">Absagen</button>`:''}
   ${state.me.isAdmin?`<button class="btn ghost small" onclick="orderStatus(${o.id},'loeschen')">Löschen</button>`:''}
   </div></article>`;
 }
 window.orderStatus=(id,status)=>act(()=>api('orderStatus',{token,id,status}),'Auftrag aktualisiert.');
 function ordersTab(){
-  const open=state.orders.filter(o=>o.status==='offen'||o.status==='angenommen');
+  const open=state.orders.filter(o=>['offen','angenommen','unterwegs','angekommen','aufgenommen'].includes(o.status));
   const done=state.orders.filter(o=>o.status==='erledigt'||o.status==='abgesagt');
   return `<h2>Aufträge der Dispo</h2>
   ${state.me.isAdmin?`<section class="card"><h3>Neuer Auftrag</h3>
@@ -215,11 +276,11 @@ function ordersTab(){
   ${open.length?open.map(orderCard).join(''):'<section class="card">Keine offenen Aufträge.</section>'}
   ${done.length?`<h3>Erledigt / abgesagt</h3>${done.map(orderCard).join('')}`:''}`;
 }
-window.createOrder=()=>act(()=>api('orderCreate',{token,
+window.createOrder=()=>{clearDrafts(['oTitle','oDriver','oPickup','oFrom','oTo','oDetails']);return act(()=>api('orderCreate',{token,
   driverId:document.getElementById('oDriver').value?Number(document.getElementById('oDriver').value):null,
   title:document.getElementById('oTitle').value,pickupAt:document.getElementById('oPickup').value,
   fromPlace:document.getElementById('oFrom').value,toPlace:document.getElementById('oTo').value,
-  details:document.getElementById('oDetails').value}),'Auftrag gesendet.');
+  details:document.getElementById('oDetails').value}),'Auftrag gesendet.');};
 function calendarTab(){
   const now=new Date(); if(!calCursor) calCursor={y:now.getFullYear(),m:now.getMonth()};
   const first=new Date(calCursor.y,calCursor.m,1), offset=(first.getDay()+6)%7;
@@ -249,8 +310,8 @@ function calendarTab(){
       ${state.me.isAdmin||v.driverId===state.me.id?`<button class="btn ghost small" onclick="decideVacation(${v.id},'loeschen')">Löschen</button>`:''}</div></section>`).join(''):'<section class="card">Keine Anträge.</section>'}`;
 }
 window.moveCal=d=>{calCursor.m+=d;if(calCursor.m<0){calCursor.m=11;calCursor.y--;}if(calCursor.m>11){calCursor.m=0;calCursor.y++;}render();};
-window.createVacation=()=>act(()=>api('vacationCreate',{token,fromDay:document.getElementById('vFrom').value,
-  toDay:document.getElementById('vTo').value,kind:document.getElementById('vKind').value,note:document.getElementById('vNote').value}),'Antrag gesendet.');
+window.createVacation=()=>{clearDrafts(['vFrom','vTo','vKind','vNote']);return act(()=>api('vacationCreate',{token,fromDay:document.getElementById('vFrom').value,
+  toDay:document.getElementById('vTo').value,kind:document.getElementById('vKind').value,note:document.getElementById('vNote').value}),'Antrag gesendet.');};
 window.decideVacation=(id,action)=>act(()=>api('vacationDecide',{token,id,action}),'Gespeichert.');
 function dispoTab(){
   const isAdmin=state.me.isAdmin===1;
@@ -269,7 +330,7 @@ function dispoTab(){
   <h2>${isAdmin?'Chat mit '+esc(partner?partner.name:''):'Nachricht an die Dispo'}</h2>
   <section class="card">${msgs.length?msgs.map(m=>{
     const mine=isAdmin?m.direction==='von_dispo':m.direction==='an_dispo';
-    return `<div class="msg ${mine?'mine':''}">${m.imageUrl?`<img src="${m.imageUrl}" alt="Gesendetes Bild">`:''}${esc(m.text)}<div class="muted" style="font-size:12px;margin-top:5px">${fmtDateTime(m.createdAt)}</div></div>`;
+    return `<div class="msg ${mine?'mine':''}">${m.kind==='scan'?'<span class="pill">Dokument-Scan</span>':m.kind==='bild'?'<span class="pill gray">Bild</span>':''}${m.imageUrl?`<img src="${m.imageUrl}" alt="Gesendetes Bild">`:''}${esc(m.text)}<div class="muted" style="font-size:12px;margin-top:5px">${fmtDateTime(m.createdAt)}</div></div>`;
   }).join(''):'<p class="muted">Noch keine Nachrichten.</p>'}
   ${pendingImage?`<div class="ok">Bild bereit: ${pendingImage.scan?'Dokument-Scan':'Foto'}<br><img src="${pendingImage.previewUrl}" style="max-width:100%;border-radius:14px;margin-top:8px"><br><button class="btn ghost small" onclick="pendingImage=null;render()">Bild verwerfen</button></div>`:''}
   <div class="grid" style="margin:12px 0">
@@ -278,10 +339,12 @@ function dispoTab(){
   </div>
   <input id="scanFile" type="file" accept="image/*" capture="environment" hidden onchange="chooseImage(this,true)">
   <input id="galleryFile" type="file" accept="image/*" hidden onchange="chooseImage(this,false)">
+  <div class="quicktexts">${['Bin unterwegs.','Bin angekommen.','Kunde aufgenommen.','Bitte Rückruf.'].map(t=>`<button class="btn ghost small" onclick="quickText('${t}')">${t}</button>`).join('')}</div>
   <label class="label">Nachricht</label><textarea class="input" id="msgText" rows="3" placeholder="Text an die Dispo …"></textarea>
   <button class="btn" style="width:100%;margin-top:12px" ${busy?'disabled':''} onclick="sendMessage()">Senden</button></section>`;
 }
 window.openChat=id=>{chatDriver=id;render();};
+window.quickText=t=>{const el=document.getElementById('msgText'); if(el){el.value=t; formDrafts.msgText=t; el.focus();}};
 window.chooseImage=async function(input,scan){
   const file=input.files&&input.files[0]; if(!file)return;
   try{ pendingImage=await prepareImage(file,scan); error=''; }catch(e){ error='Bild konnte nicht vorbereitet werden.'; }
@@ -300,9 +363,10 @@ async function prepareImage(file,scan){
 window.sendMessage=function(){
   const text=document.getElementById('msgText').value;
   const image=pendingImage?{dataBase64:pendingImage.dataBase64,mimeType:pendingImage.mimeType}:undefined;
+  const scan=!!(pendingImage&&pendingImage.scan);
   const driverId=state.me.isAdmin?chatDriver:undefined;
-  pendingImage=null;
-  act(()=>api('messageSend',{token,driverId,text,image}),(image?'Bild':'Nachricht')+' gesendet.');
+  pendingImage=null; clearDrafts(['msgText']);
+  act(()=>api('messageSend',{token,driverId,text,image,scan}),(image?'Bild':'Nachricht')+' gesendet.');
 };
 function adminTab(){
   const now=Date.now(), month=dayKey(now).slice(0,7);
@@ -334,14 +398,14 @@ function driverForm(d){
   <label class="label">Geschlecht</label><select class="input" id="dGender"><option value="m" ${d&&d.gender==='m'?'selected':''}>Männlich</option><option value="w" ${d&&d.gender==='w'?'selected':''}>Weiblich</option></select>
   <label class="label">Neue PIN (leer = alte bleibt)</label><input class="input" id="dPin" inputmode="numeric" autocomplete="off" placeholder="4–8 Ziffern">
   <label class="label">Aktiv</label><select class="input" id="dActive"><option value="1" ${!d||d.active?'selected':''}>Ja</option><option value="0" ${d&&!d.active?'selected':''}>Nein</option></select>
-  <label class="label">Admin</label><select class="input" id="dAdmin"><option value="0" ${!d||!d.isAdmin?'selected':''}>Nein</option><option value="1" ${d&&d.isAdmin?'selected':''}>Ja</option></select>
+  <label class="label">Admin</label><input class="input" id="dAdmin" value="${d&&d.isAdmin?'Nur Serhat':'Nein'}" disabled>
   <button class="btn" style="width:100%;margin-top:14px" onclick="saveDriver()">Speichern</button>`;
 }
 window.editDriver=id=>{const d=state.drivers.find(x=>x.id===id);document.getElementById('driverForm').innerHTML=driverForm(d);document.getElementById('driverForm').scrollIntoView({behavior:'smooth'});};
 window.saveDriver=()=>act(()=>api('driverSave',{token,id:document.getElementById('dId').value?Number(document.getElementById('dId').value):null,
   name:document.getElementById('dName').value,vehicle:document.getElementById('dVehicle').value,
   gender:document.getElementById('dGender').value,pin:document.getElementById('dPin').value,
-  active:Number(document.getElementById('dActive').value),isAdmin:Number(document.getElementById('dAdmin').value)}),'Fahrer gespeichert.');
+  active:Number(document.getElementById('dActive').value),isAdmin:0}),'Fahrer gespeichert.');
 window.exportCsv=async function(){
   try{ const r=await api('exportCsv',{token,month:document.getElementById('exportMonth').value});
     const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([r.csv],{type:'text/csv;charset=utf-8'}));a.download=r.filename;a.click();
@@ -351,11 +415,13 @@ function profileTab(appName){
   const me=state.me;
   return `<h2>Profil</h2><section class="card"><div class="row">${avatar(me)}<div><b>${esc(me.name)}</b><br><span class="muted">${esc(me.vehicle||'')} · ${esc(appName)}</span></div></div>
   <h3>Farbe</h3><div class="row" style="flex-wrap:wrap">${COLORS.map(c=>`<button aria-label="Farbe ${c}" onclick="saveProfile('${c}')" style="width:44px;height:44px;border-radius:50%;border:${me.color===c?'4px solid #171717':'1px solid #ddd'};background:${c}"></button>`).join('')}</div>
-  <p class="muted">Version ${(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.VERSION)||'1.0.0'} · Updates kommen automatisch über Internet, gleicher Link.</p>
+  <h3>Symbol</h3><div class="row" style="flex-wrap:wrap">${[['car','🚕'],['star','⭐'],['sun','☀️'],['moon','🌙'],['shield','🛡️'],['zap','⚡'],['flag','🏁'],['compass','🧭']].map(a=>`<button class="btn ghost small" onclick="saveAvatar('${a[0]}')" aria-label="Symbol ${a[0]}">${a[1]}</button>`).join('')}</div>
+  <p class="muted">App-Version ${(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.VERSION)||'1.2.0'}${backendVersion?' · Backend '+esc(backendVersion):''} · ${lastSync?'Zuletzt synchronisiert '+fmtTime(lastSync)+' Uhr':'Noch nicht synchronisiert'} · Updates kommen automatisch über Internet, gleicher Link.</p>
   <button class="btn ghost" onclick="checkUpdate()">Jetzt auf Update prüfen</button></section>
   ${installHelp(appName)}`;
 }
 window.saveProfile=color=>act(()=>api('profileUpdate',{token,color,avatar:state.me.avatar||'car'}),'Profil gespeichert.');
+window.saveAvatar=avatar=>act(()=>api('profileUpdate',{token,color:state.me.color||'#f2b705',avatar}),'Symbol gespeichert.');
 window.checkUpdate=async function(){
   notice='Update-Prüfung läuft …'; render();
   try{
@@ -390,8 +456,9 @@ setInterval(()=>{
   const el=document.getElementById('liveTimer');
   if(el&&state) el.textContent=fmtDurSec(workedMs(state.events,state.me.id,new Date(dayKey(Date.now())+'T00:00:00').getTime(),Date.now()));
 },1000);
-setInterval(()=>{ if(token&&document.visibilityState==='visible') refresh().catch(()=>{}); },60000);
+setInterval(()=>{ if(token&&document.visibilityState==='visible'&&!busy) refresh().catch(()=>{}); },20000);
 document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible'&&token) refresh().catch(()=>{}); });
-window.addEventListener('online',()=>{ if(token) refresh().catch(()=>{}); });
+window.addEventListener('online',()=>{ render(); if(token) refresh().catch(()=>{}); });
+window.addEventListener('offline',()=>render());
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 loadAll();

@@ -6,6 +6,8 @@
  * Der Einrichtungscode steht nur im Ausführungsprotokoll und in Script Properties.
  */
 const TZ = 'Europe/Berlin';
+const APP_VERSION = '1.2.0';
+const API_VERSION = 2;
 const SEED = [
   [1,'Serhat','Dispo / Admin','m','#111111','crown','',1,1,0],
   [2,'Ilker','Wagen 1','m','#f2b705','car','',0,1,1],
@@ -25,9 +27,10 @@ const TABLES = {
   Schicht:['id','driverId','type','at','atText'],
   Urlaub:['id','driverId','fromDay','toDay','kind','status','note','createdAt'],
   Auftraege:['id','driverId','title','details','pickupAt','fromPlace','toPlace','status','createdAt'],
-  Nachrichten:['id','driverId','direction','text','imageFileId','readByAdmin','readByDriver','createdAt'],
+  Nachrichten:['id','driverId','direction','text','imageFileId','readByAdmin','readByDriver','createdAt','kind'],
   Standorte:['driverId','lat','lng','accuracy','speed','heading','updatedAt'],
-  LoginVersuche:['driverId','fails','lockedUntil']
+  LoginVersuche:['driverId','fails','lockedUntil'],
+  Anfragen:['requestId','action','actorHash','resultJson','createdAt']
 };
 
 function setup() {
@@ -43,9 +46,15 @@ function setup() {
   }
   Object.keys(TABLES).forEach(function(name){ ensureSheet_(ss, name, TABLES[name]); });
   const drivers = sheet_('Fahrer');
-  if (drivers.getLastRow() < 2) {
-    drivers.getRange(2,1,SEED.length,SEED[0].length).setValues(SEED);
-  }
+  const existingIds = {};
+  drivers_().forEach(function(d){ existingIds[Number(d.id)] = true; });
+  SEED.forEach(function(seed){
+    if (!existingIds[Number(seed[0])]) {
+      const obj = {};
+      TABLES.Fahrer.forEach(function(h, i){ obj[h] = seed[i]; });
+      appendRowObj_('Fahrer', obj);
+    }
+  });
   // Admin ist exakt nur Serhat (id 1); alle Fahrer eigene PIN, keine Standard-PIN.
   drivers_().forEach(function(d){
     if (Number(d.id) === 1) updateRow_('Fahrer', d._row, {name:'Serhat', isAdmin:1, active:1});
@@ -74,7 +83,7 @@ function resetSetupCode() {
 }
 
 function doGet() {
-  return json_({ok:true, app:'Taxi Fahrer App', version:'1.0.1', time:new Date().toISOString()});
+  return json_({ok:true, app:'Taxi Fahrer App', version:APP_VERSION, apiVersion:API_VERSION, time:new Date().toISOString()});
 }
 
 function doPost(e) {
@@ -86,7 +95,7 @@ function doPost(e) {
     const args = body.args || {};
     const fn = ACTIONS[action];
     if (!fn) throw new Error('Unbekannte Aktion: ' + action);
-    return json_({ok:true, result:fn(args)});
+    return json_({ok:true, version:APP_VERSION, apiVersion:API_VERSION, result:runAction_(action, fn, args)});
   } catch (err) {
     return json_({ok:false, error:String(err && err.message || err)});
   } finally {
@@ -96,6 +105,47 @@ function doPost(e) {
 
 function json_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+function runAction_(action, fn, args) {
+  const idempotent = ['shift','vacationCreate','vacationDecide','orderCreate','orderStatus','messageSend','messageRead','profileUpdate','driverSave'];
+  const requestId = String(args.requestId || '');
+  if (idempotent.indexOf(action) < 0 || !/^[A-Za-z0-9_-]{12,80}$/.test(requestId)) return fn(args);
+  const actorHash = args.token ? hash_(String(args.token)) : '';
+  const existing = rows_('Anfragen').filter(function(r){
+    return String(r.requestId) === requestId && String(r.action) === action && String(r.actorHash || '') === actorHash;
+  })[0];
+  if (existing) {
+    try { return JSON.parse(String(existing.resultJson || '{}')); } catch (e) { return {ok:true, duplicate:true}; }
+  }
+  const result = fn(args);
+  if (!result || result.ok !== false) {
+    appendRowObj_('Anfragen', {requestId:requestId, action:action, actorHash:actorHash,
+      resultJson:JSON.stringify(result || {ok:true}), createdAt:Date.now()});
+    pruneRequests_();
+  }
+  return result;
+}
+function pruneRequests_() {
+  const rows = rows_('Anfragen');
+  if (rows.length <= 1000) return;
+  const cutoff = Date.now() - 7*24*60*60*1000;
+  rows.filter(function(r){ return Number(r.createdAt) < cutoff; })
+    .sort(function(a,b){ return b._row-a._row; })
+    .forEach(function(r){ deleteRow_('Anfragen', r._row); });
+}
+function isoDay_(value) {
+  if (Object.prototype.toString.call(value) === '[object Date]' && !isNaN(value.getTime())) {
+    return Utilities.formatDate(value, TZ, 'yyyy-MM-dd');
+  }
+  const s = String(value || '').trim();
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : s;
+}
+function dateTimeText_(value) {
+  if (Object.prototype.toString.call(value) === '[object Date]' && !isNaN(value.getTime())) {
+    return Utilities.formatDate(value, TZ, "yyyy-MM-dd'T'HH:mm");
+  }
+  return String(value || '');
 }
 function ss_() {
   const id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
@@ -107,28 +157,53 @@ function ensureSheet_(ss, name, headers) {
   if (!sh) sh = ss.insertSheet(name);
   if (sh.getLastRow() === 0) {
     sh.getRange(1,1,1,headers.length).setValues([headers]);
-    sh.setFrozenRows(1);
-    sh.getRange(1,1,1,headers.length).setFontWeight('bold').setBackground('#f2b705');
+  } else {
+    const width = Math.max(sh.getLastColumn(), 1);
+    const current = sh.getRange(1,1,1,width).getValues()[0].map(function(h){ return String(h || '').trim(); });
+    headers.forEach(function(h){
+      if (current.indexOf(h) < 0) {
+        current.push(h);
+        sh.getRange(1,current.length).setValue(h);
+      }
+    });
   }
+  sh.setFrozenRows(1);
+  const head = headers_(name, sh);
+  sh.getRange(1,1,1,head.length).setFontWeight('bold').setBackground('#f2b705');
+  const textColumns = {Fahrer:['pinHash'], Urlaub:['fromDay','toDay'], Auftraege:['pickupAt'], Anfragen:['requestId','actorHash','resultJson']};
+  (textColumns[name] || []).forEach(function(h){
+    const col = head.indexOf(h) + 1;
+    if (col > 0) sh.getRange(2,col,Math.max(sh.getMaxRows()-1,1),1).setNumberFormat('@');
+  });
   return sh;
+}
+function headers_(name, existingSheet) {
+  const sh = existingSheet || ss_().getSheetByName(name);
+  if (!sh || sh.getLastColumn() === 0) return TABLES[name].slice();
+  return sh.getRange(1,1,1,sh.getLastColumn()).getValues()[0].map(function(h){ return String(h || '').trim(); });
 }
 function sheet_(name) { return ensureSheet_(ss_(), name, TABLES[name]); }
 function rows_(name) {
   const sh = sheet_(name);
   const values = sh.getDataRange().getValues();
   const head = values[0] || TABLES[name];
-  return values.slice(1).filter(function(r){ return r.some(function(v){ return v !== ''; }); })
-    .map(function(r, i){
-      const o = {_row:i+2};
-      head.forEach(function(h, j){ o[h] = r[j]; });
-      return o;
-    });
+  const out = [];
+  values.slice(1).forEach(function(r, i){
+    if (!r.some(function(v){ return v !== ''; })) return;
+    const o = {_row:i+2};
+    head.forEach(function(h, j){ o[h] = r[j]; });
+    out.push(o);
+  });
+  return out;
+}
+function appendRowObj_(name, obj) {
+  const head = headers_(name, sheet_(name));
+  sheet_(name).appendRow(head.map(function(h){ return obj[h] === undefined ? '' : obj[h]; }));
 }
 function append_(name, obj) {
-  const head = TABLES[name];
   const id = obj.id || nextId_(name);
   obj.id = id;
-  sheet_(name).appendRow(head.map(function(h){ return obj[h] === undefined ? '' : obj[h]; }));
+  appendRowObj_(name, obj);
   return id;
 }
 function nextId_(name) {
@@ -137,7 +212,7 @@ function nextId_(name) {
 }
 function updateRow_(name, rowNumber, patch) {
   const sh = sheet_(name);
-  const head = TABLES[name];
+  const head = headers_(name, sh);
   Object.keys(patch).forEach(function(k){
     const col = head.indexOf(k) + 1;
     if (col > 0) sh.getRange(rowNumber, col).setValue(patch[k]);
@@ -181,7 +256,7 @@ function publicDriver_(d, full) {
 }
 function makeSession_(driverId) {
   const token = randomToken_();
-  sheet_('Sitzungen').appendRow([hash_(token), Number(driverId), Date.now() + 60*24*60*60*1000]);
+  appendRowObj_('Sitzungen', {tokenHash:hash_(token), driverId:Number(driverId), expiresAt:Date.now() + 60*24*60*60*1000});
   return token;
 }
 function auth_(token) {
@@ -195,7 +270,7 @@ function auth_(token) {
 }
 function authAdmin_(token) {
   const d = auth_(token);
-  if (Number(d.isAdmin) !== 1) throw new Error('Nur für Admin / Dispo.');
+  if (!isSerhat_(d) || Number(d.isAdmin) !== 1) throw new Error('Nur für Serhat als Admin / Dispo.');
   return d;
 }
 function attempt_(driverId) {
@@ -206,7 +281,7 @@ function recordFail_(driverId) {
   const fails = (att ? Number(att.fails)||0 : 0) + 1;
   const lockedUntil = fails >= 5 ? Date.now() + 15*60*1000 : 0;
   if (att) updateRow_('LoginVersuche', att._row, {fails:lockedUntil?0:fails, lockedUntil:lockedUntil});
-  else sheet_('LoginVersuche').appendRow([Number(driverId), lockedUntil?0:fails, lockedUntil]);
+  else appendRowObj_('LoginVersuche', {driverId:Number(driverId), fails:lockedUntil?0:fails, lockedUntil:lockedUntil});
   return lockedUntil;
 }
 function clearFails_(driverId) {
@@ -232,10 +307,15 @@ function imageData_(fileId) {
 }
 
 const ACTIONS = {
+  health: function() {
+    return {ok:true, version:APP_VERSION, apiVersion:API_VERSION, serverTime:Date.now(),
+      capabilities:['bootstrap','login','shift','orders','calendar','chat','scan','live-location']};
+  },
   bootstrap: function() {
     const all = drivers_().filter(function(d){ return Number(d.active) === 1; });
+    const needsSetup = !all.some(function(d){ return isSerhat_(d) && d.pinHash; });
     return {drivers:all.map(function(d){ return publicDriver_(d,false); }),
-      needsSetup:!all.some(function(d){ return isSerhat_(d) && d.pinHash; }), canSetup:true};
+      needsSetup:needsSetup, canSetup:needsSetup, version:APP_VERSION, apiVersion:API_VERSION, serverTime:Date.now()};
   },
   setupAdmin: function(args) {
     const code = String(args.code||''), pin = String(args.pin||'');
@@ -296,22 +376,23 @@ const ACTIONS = {
         speed:l.speed===''?null:Number(l.speed), heading:l.heading===''?null:Number(l.heading), updatedAt:Number(l.updatedAt)});
     });
     return {
+      version:APP_VERSION, apiVersion:API_VERSION, serverTime:Date.now(),
       me:publicDriver_(me,true),
       drivers:all.map(function(d){ return publicDriver_(d,true); }),
       events:events,
       vacations:rows_('Urlaub').filter(function(v){ return isAdmin || Number(v.driverId)===Number(me.id) || v.status==='genehmigt'; })
         .sort(function(a,b){ return Number(b.createdAt)-Number(a.createdAt); })
         .map(function(v){ return {id:Number(v.id), driverId:Number(v.driverId), driverName:nameOf(v.driverId),
-          fromDay:String(v.fromDay), toDay:String(v.toDay), kind:String(v.kind), status:String(v.status), note:v.note||null}; }),
+          fromDay:isoDay_(v.fromDay), toDay:isoDay_(v.toDay), kind:String(v.kind), status:String(v.status), note:v.note||null}; }),
       orders:rows_('Auftraege').filter(function(o){ return isAdmin || o.driverId==='' || Number(o.driverId)===Number(me.id); })
         .sort(function(a,b){ return Number(b.createdAt)-Number(a.createdAt); }).slice(0,200)
         .map(function(o){ return {id:Number(o.id), driverId:o.driverId===''?null:Number(o.driverId), title:String(o.title),
-          details:o.details||null, pickupAt:o.pickupAt||null, fromPlace:o.fromPlace||null, toPlace:o.toPlace||null,
+          details:o.details||null, pickupAt:dateTimeText_(o.pickupAt) || null, fromPlace:o.fromPlace||null, toPlace:o.toPlace||null,
           status:String(o.status), createdAt:Number(o.createdAt)}; }),
       messages:rows_('Nachrichten').filter(function(m){ return isAdmin || Number(m.driverId)===Number(me.id); })
         .sort(function(a,b){ return Number(a.createdAt)-Number(b.createdAt); }).slice(-300)
         .map(function(m){ return {id:Number(m.id), driverId:Number(m.driverId), driverName:nameOf(m.driverId),
-          direction:String(m.direction), text:String(m.text||''), imageUrl:imageData_(m.imageFileId),
+          direction:String(m.direction), kind:String(m.kind || (m.imageFileId ? 'bild' : 'text')), text:String(m.text||''), imageUrl:imageData_(m.imageFileId),
           readByAdmin:Number(m.readByAdmin)||0, readByDriver:Number(m.readByDriver)||0, createdAt:Number(m.createdAt)}; }),
       locations:locations
     };
@@ -326,7 +407,7 @@ const ACTIONS = {
     append_('Schicht', {driverId:Number(me.id), type:type, at:now,
       atText:Utilities.formatDate(new Date(now), TZ, 'dd.MM.yyyy HH:mm:ss')});
     if (type === 'pause' || type === 'end') clearLocation_(me.id);
-    return {ok:true, error:null};
+    return {ok:true, error:null, type:type, at:now, serverTime:now};
   },
   locationUpdate: function(args) {
     const me = auth_(args.token);
@@ -337,8 +418,8 @@ const ACTIONS = {
     if (!(vals.lat>=-90&&vals.lat<=90&&vals.lng>=-180&&vals.lng<=180)) return {ok:false,error:'Standort ungültig.'};
     const existing = rows_('Standorte').filter(function(r){ return Number(r.driverId)===Number(me.id); })[0];
     if (existing) updateRow_('Standorte', existing._row, vals);
-    else sheet_('Standorte').appendRow(TABLES.Standorte.map(function(h){ return vals[h]; }));
-    return {ok:true, error:null};
+    else appendRowObj_('Standorte', vals);
+    return {ok:true, error:null, updatedAt:vals.updatedAt};
   },
   locationStop: function(args) { const me=auth_(args.token); clearLocation_(me.id); return {ok:true}; },
   vacationCreate: function(args) {
@@ -380,7 +461,7 @@ const ACTIONS = {
       if (Number(me.isAdmin)!==1) throw new Error('Nur Admin.');
       deleteRow_('Auftraege', o._row);
     } else {
-      if (['offen','angenommen','erledigt','abgesagt'].indexOf(args.status)<0) throw new Error('Status ungültig.');
+      if (['offen','angenommen','unterwegs','angekommen','aufgenommen','erledigt','abgesagt'].indexOf(args.status)<0) throw new Error('Status ungültig.');
       if (Number(me.isAdmin)!==1 && o.driverId!=='' && Number(o.driverId)!==Number(me.id)) throw new Error('Auftrag gehört einem anderen Fahrer.');
       updateRow_('Auftraege', o._row, {status:args.status, driverId:o.driverId===''?Number(me.id):o.driverId});
     }
@@ -406,8 +487,9 @@ const ACTIONS = {
         'fahrer-' + target + '-' + Utilities.formatDate(new Date(), TZ, 'yyyyMMdd-HHmmss') + '.' + ext);
       fileId = folder.createFile(blob).getId();
     }
+    const kind = args.image ? (args.scan ? 'scan' : 'bild') : 'text';
     append_('Nachrichten', {driverId:target, direction:isAdmin?'von_dispo':'an_dispo', text:text, imageFileId:fileId,
-      readByAdmin:isAdmin?1:0, readByDriver:isAdmin?0:1, createdAt:Date.now()});
+      readByAdmin:isAdmin?1:0, readByDriver:isAdmin?0:1, createdAt:Date.now(), kind:kind});
     return {ok:true,error:null};
   },
   messageRead: function(args) {
@@ -441,8 +523,9 @@ const ACTIONS = {
       updateRow_('Fahrer', d._row, vals);
     } else {
       if (vals.name.trim().toLowerCase()==='serhat') throw new Error('Serhat ist bereits der einzige Admin.');
-      vals.id = nextId_('Fahrer'); vals.isAdmin=0; vals.pinHash = vals.pinHash || ''; vals.color = '#f2b705'; vals.avatar = 'car'; vals.sort = 99;
-      sheet_('Fahrer').appendRow(TABLES.Fahrer.map(function(h){ return vals[h]===undefined?'':vals[h]; }));
+      vals.id = nextId_('Fahrer'); vals.isAdmin=0; vals.pinHash = vals.pinHash || ''; vals.color = '#f2b705'; vals.avatar = 'car';
+      vals.sort = drivers_().reduce(function(m,d){ return Math.max(m, Number(d.sort)||0); }, 0) + 1;
+      appendRowObj_('Fahrer', vals);
     }
     return {ok:true};
   },
@@ -457,8 +540,9 @@ const ACTIONS = {
       if (day.indexOf(month)!==0) return;
       const d = all.filter(function(x){return Number(x.id)===Number(e.driverId);})[0];
       const label = {start:'Start',pause:'Pause',resume:'Weiter',end:'Ende'}[e.type] || e.type;
+      const csvCell = function(v){ return '"' + String(v == null ? '' : v).replace(/"/g,'""') + '"'; };
       lines.push([d?d.name:e.driverId, d?d.vehicle:'', day, label,
-        Utilities.formatDate(new Date(Number(e.at)), TZ, 'dd.MM.yyyy HH:mm:ss')].join(';'));
+        Utilities.formatDate(new Date(Number(e.at)), TZ, 'dd.MM.yyyy HH:mm:ss')].map(csvCell).join(';'));
     });
     return {csv:'\uFEFF' + lines.join('\n'), filename:'arbeitszeiten-' + month + '.csv'};
   }
