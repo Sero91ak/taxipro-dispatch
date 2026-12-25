@@ -26,3 +26,14 @@ table{width:100%;border-collapse:collapse}th,td{padding:9px 6px;border-bottom:1p
 .quicktexts{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}.msg .pill{margin-bottom:8px}
 button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:3px solid #171717;outline-offset:2px}
 @media(max-width:640px){.tiles{grid-template-columns:repeat(2,1fr)}.conn{display:none}.top h1{font-size:18px}}
+
+/* Muse-Design übernommen: warmes Hellgrau, weiße Karten, Schwarz/Gelb */
+:root{--bg:#f4f1ea;--surface:#fff;--text:#111;--dim:#5f5a52;--border:#e3ddd0;--accent:#f2b705}
+body{background:var(--bg);color:var(--text);font-family:Archivo,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}
+.wrap{max-width:672px;padding:16px 16px 112px}.top{background:rgba(244,241,234,.96);border-bottom:0}.topin{max-width:672px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:16px;box-shadow:none}
+.hero{background:#111;border-color:#111;border-radius:24px;padding:20px}.hero .sub{color:#f2b705;font-weight:700}.bigtime{font-size:48px;font-weight:900}
+.driver,.pinpad button,.tiles button,.cal div,.cal button{border-color:var(--border);background:var(--surface);border-radius:16px;box-shadow:none}
+.driver.sel{outline:3px solid var(--accent)}.nav{background:var(--surface);border-top:1px solid var(--border)}.nav button{color:var(--dim);border-radius:0;position:relative}.nav button.on{background:transparent;color:var(--text)}.nav button.on:before{content:"";position:absolute;left:16px;right:16px;top:-8px;height:4px;border-radius:0 0 6px 6px;background:var(--accent)}
+.btn{border-radius:16px}.input{border-color:var(--border);border-radius:12px}.muted,.sub{color:var(--dim)}
+@media(prefers-color-scheme:dark){:root{--bg:#111;--surface:#1e1e1e;--text:#f5f2ea;--dim:#a8a29a;--border:#33302a}body{background:var(--bg);color:var(--text)}.top{background:rgba(17,17,17,.96)}.card,.driver,.pinpad button,.tiles button,.cal div,.cal button,.input,.btn.ghost,.nav{background:var(--surface);color:var(--text);border-color:var(--border)}.msg{background:var(--surface);border-color:var(--border)}}

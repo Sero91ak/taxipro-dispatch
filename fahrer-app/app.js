@@ -8,11 +8,20 @@ let token = localStorage.getItem('taxi-token') || '';
 let boot = null, state = null, tab = 'start', selectedDriver = null, pin = '', setupStep = false;
 let chatDriver = null, pendingImage = null, calCursor = null, watchId = null, wakeLock = null, lastLocSent = 0, locStatus = 'aus';
 let busy = false, notice = '', error = '', lastSync = 0, backendVersion = '', formDrafts = {};
+let legacyMode=false, legacyPin=sessionStorage.getItem('taxi-legacy-pin')||'', legacyName=localStorage.getItem('taxi-legacy-name')||'';
+const LEGACY_DRIVERS=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,gender:'m',color:COLORS[i%COLORS.length],avatar:'car',pin:'gesetzt'}));
+function legacyStore(k,v){const key='taxi-legacy-'+k;if(v===undefined){try{return JSON.parse(localStorage.getItem(key)||'null')}catch(e){return null}}localStorage.setItem(key,JSON.stringify(v));return v}
+function legacyState(){const me=LEGACY_DRIVERS.find(d=>d.name===legacyName)||LEGACY_DRIVERS[0];const local=legacyStore('state')||{};return {me,drivers:LEGACY_DRIVERS,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.3.0',apiVersion:2}}
+function saveLegacy(mut){const st=legacyState();mut(st);legacyStore('state',{events:st.events,orders:st.orders,vacations:st.vacations,messages:st.messages,locations:st.locations});return st}
 
 function requestId(){
   const a=new Uint8Array(16);
   if(window.crypto&&crypto.getRandomValues) crypto.getRandomValues(a); else for(let i=0;i<a.length;i++) a[i]=Math.floor(Math.random()*256);
   return 'req_'+Array.from(a,b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function legacyFetch(payload){
+  const res=await fetch(apiUrl,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload),redirect:'follow',cache:'no-store'});
+  return JSON.parse(await res.text());
 }
 async function api(action, args = {}) {
   if (!apiUrl) throw new Error('Backend-URL fehlt. Bitte zuerst Apps Script bereitstellen und URL eintragen.');
@@ -30,6 +39,42 @@ async function api(action, args = {}) {
   const text=await res.text().catch(()=>'');
   let data=null; try{data=JSON.parse(text);}catch(e){}
   if(!data||typeof data.ok!=='boolean') throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.');
+  if(data.api==='API2' && !('result' in data)){
+    legacyMode=true; backendVersion=data.version||'1.2'; lastSync=Date.now();
+    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.3.0',apiVersion:2};
+    if(action==='login'){
+      const d=LEGACY_DRIVERS.find(x=>x.id===Number(args.driverId));
+      const r=await legacyFetch({action:'login',name:d?d.name:'',pin:args.pin});
+      if(!r.ok) return {ok:false,token:null,error:r.error||'PIN falsch.'};
+      legacyName=d.name; legacyPin=String(args.pin); localStorage.setItem('taxi-legacy-name',legacyName); sessionStorage.setItem('taxi-legacy-pin',legacyPin);
+      return {ok:true,token:'legacy',error:null};
+    }
+    if(action==='state') return legacyState();
+    if(action==='logout'){legacyPin='';sessionStorage.removeItem('taxi-legacy-pin');return {ok:true}}
+    if(action==='shift'){
+      const label={start:'Schichtstart',end:'Schichtende'}[args.type];
+      if(label) legacyFetch({action:'schicht',name:legacyName,pin:legacyPin,aktion:label}).catch(()=>{});
+      saveLegacy(st=>st.events.push({id:Date.now(),driverId:st.me.id,type:args.type,at:Date.now()}));
+      if(args.type==='pause'||args.type==='end') saveLegacy(st=>st.locations=st.locations.filter(l=>l.driverId!==st.me.id));
+      return {ok:true};
+    }
+    if(action==='locationUpdate'){saveLegacy(st=>{st.locations=st.locations.filter(l=>l.driverId!==st.me.id);st.locations.push({driverId:st.me.id,lat:args.lat,lng:args.lng,accuracy:args.accuracy,speed:args.speed,heading:args.heading,updatedAt:Date.now()})});return {ok:true}}
+    if(action==='locationStop'){saveLegacy(st=>st.locations=st.locations.filter(l=>l.driverId!==st.me.id));return {ok:true}}
+    if(action==='messageSend'){
+      const text=args.text||(args.scan?'Dokument-Scan':'Bild');
+      legacyFetch({action:args.scan?'scan':'chat',name:legacyName,pin:legacyPin,text,code:text,typ:args.scan?'Dokument':'Chat'}).catch(()=>{});
+      saveLegacy(st=>st.messages.push({id:Date.now(),driverId:args.driverId||st.me.id,driverName:legacyName,direction:st.me.isAdmin?'von_dispo':'an_dispo',kind:args.scan?'scan':args.image?'bild':'text',text,imageUrl:args.image?'data:'+args.image.mimeType+';base64,'+args.image.dataBase64:null,readByAdmin:0,readByDriver:0,createdAt:Date.now()}));
+      return {ok:true};
+    }
+    if(action==='messageRead') return {ok:true};
+    if(action==='orderCreate'){saveLegacy(st=>st.orders.unshift({id:Date.now(),driverId:args.driverId,title:args.title||'Auftrag',details:args.details,pickupAt:args.pickupAt,fromPlace:args.fromPlace,toPlace:args.toPlace,status:'offen',createdAt:Date.now()}));return {ok:true}}
+    if(action==='orderStatus'){saveLegacy(st=>{const o=st.orders.find(x=>x.id===args.id);if(o){if(args.status==='loeschen')st.orders=st.orders.filter(x=>x.id!==args.id);else o.status=args.status}});return {ok:true}}
+    if(action==='vacationCreate'){saveLegacy(st=>st.vacations.unshift({id:Date.now(),driverId:st.me.id,driverName:st.me.name,fromDay:args.fromDay,toDay:args.toDay,kind:args.kind,status:'beantragt',note:args.note}));return {ok:true}}
+    if(action==='vacationDecide'){saveLegacy(st=>{const v=st.vacations.find(x=>x.id===args.id);if(v){if(args.action==='loeschen')st.vacations=st.vacations.filter(x=>x.id!==args.id);else v.status=args.action}});return {ok:true}}
+    if(action==='profileUpdate'||action==='driverSave') return {ok:true};
+    if(action==='exportCsv') return {csv:'\uFEFFFahrer;Datum;Ereignis\n',filename:'arbeitszeiten-'+args.month+'.csv'};
+    return {ok:true};
+  }
   if(data.version) backendVersion=data.version;
   const expected=(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.API_VERSION)||2;
   if(data.apiVersion&&Number(data.apiVersion)!==Number(expected)) throw new Error('App und Backend passen nicht zusammen. Bitte App neu laden oder Dispo informieren.');
@@ -80,6 +125,7 @@ async function loadAll(){
   try{
     if(!apiUrl){ renderSetupUrl(); return; }
     boot = validateBootstrap(await api('bootstrap'));
+    if(token==='legacy'&&!legacyPin){token='';localStorage.removeItem('taxi-token');}
     if(token){
       try{ state = validateState(await api('state',{token})); }
       catch(e){ token=''; localStorage.removeItem('taxi-token'); state=null; }
@@ -416,7 +462,7 @@ function profileTab(appName){
   return `<h2>Profil</h2><section class="card"><div class="row">${avatar(me)}<div><b>${esc(me.name)}</b><br><span class="muted">${esc(me.vehicle||'')} · ${esc(appName)}</span></div></div>
   <h3>Farbe</h3><div class="row" style="flex-wrap:wrap">${COLORS.map(c=>`<button aria-label="Farbe ${c}" onclick="saveProfile('${c}')" style="width:44px;height:44px;border-radius:50%;border:${me.color===c?'4px solid #171717':'1px solid #ddd'};background:${c}"></button>`).join('')}</div>
   <h3>Symbol</h3><div class="row" style="flex-wrap:wrap">${[['car','🚕'],['star','⭐'],['sun','☀️'],['moon','🌙'],['shield','🛡️'],['zap','⚡'],['flag','🏁'],['compass','🧭']].map(a=>`<button class="btn ghost small" onclick="saveAvatar('${a[0]}')" aria-label="Symbol ${a[0]}">${a[1]}</button>`).join('')}</div>
-  <p class="muted">App-Version ${(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.VERSION)||'1.2.0'}${backendVersion?' · Backend '+esc(backendVersion):''} · ${lastSync?'Zuletzt synchronisiert '+fmtTime(lastSync)+' Uhr':'Noch nicht synchronisiert'} · Updates kommen automatisch über Internet, gleicher Link.</p>
+  <p class="muted">App-Version ${(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.VERSION)||'1.3.0'}${backendVersion?' · Backend '+esc(backendVersion):''} · ${lastSync?'Zuletzt synchronisiert '+fmtTime(lastSync)+' Uhr':'Noch nicht synchronisiert'} · Updates kommen automatisch über Internet, gleicher Link.</p>
   <button class="btn ghost" onclick="checkUpdate()">Jetzt auf Update prüfen</button></section>
   ${installHelp(appName)}`;
 }
