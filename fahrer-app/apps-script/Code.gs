@@ -46,6 +46,11 @@ function setup() {
   if (drivers.getLastRow() < 2) {
     drivers.getRange(2,1,SEED.length,SEED[0].length).setValues(SEED);
   }
+  // Admin ist exakt nur Serhat (id 1); alle Fahrer eigene PIN, keine Standard-PIN.
+  drivers_().forEach(function(d){
+    if (Number(d.id) === 1) updateRow_('Fahrer', d._row, {name:'Serhat', isAdmin:1, active:1});
+    else if (Number(d.isAdmin) === 1) updateRow_('Fahrer', d._row, {isAdmin:0});
+  });
   if (!props.getProperty('SETUP_CODE_HASH')) {
     const code = String(Math.floor(10000000 + Math.random()*90000000));
     props.setProperty('SETUP_CODE_HASH', hash_('taxi-setup:' + code));
@@ -69,7 +74,7 @@ function resetSetupCode() {
 }
 
 function doGet() {
-  return json_({ok:true, app:'Taxi Fahrer App', version:'1.0.0', time:new Date().toISOString()});
+  return json_({ok:true, app:'Taxi Fahrer App', version:'1.0.1', time:new Date().toISOString()});
 }
 
 function doPost(e) {
@@ -154,6 +159,17 @@ function checkPin_(stored, pin) {
   const parts = String(stored).split(':');
   return hash_(parts[0] + ':' + pin) === parts[1];
 }
+
+function pinProblem_(pin, exceptDriverId) {
+  pin = String(pin || '');
+  if (!/^\d{4,8}$/.test(pin)) return 'PIN 4–8 Ziffern.';
+  var weak = ['1234','9876','123456','654321','12345678','87654321','0000','1111','2222','3333','4444','5555','6666','7777','8888','9999','000000','111111','123123','112233'];
+  if (weak.indexOf(pin) >= 0 || /^(\d)\1+$/.test(pin)) return 'Diese PIN ist zu einfach. Bitte eigene, nicht erratbare PIN wählen (keine 1234/9876).';
+  var dup = drivers_().some(function(d){ return Number(d.id) !== Number(exceptDriverId||0) && d.pinHash && checkPin_(d.pinHash, pin); });
+  if (dup) return 'Diese PIN nutzt schon ein anderer Fahrer. Jeder Fahrer braucht seine eigene PIN.';
+  return '';
+}
+function isSerhat_(d) { return d && Number(d.id) === 1 && String(d.name).trim().toLowerCase() === 'serhat'; }
 function drivers_() {
   return rows_('Fahrer').sort(function(a,b){ return Number(a.sort)-Number(b.sort); });
 }
@@ -219,11 +235,12 @@ const ACTIONS = {
   bootstrap: function() {
     const all = drivers_().filter(function(d){ return Number(d.active) === 1; });
     return {drivers:all.map(function(d){ return publicDriver_(d,false); }),
-      needsSetup:!all.some(function(d){ return Number(d.isAdmin)===1 && d.pinHash; }), canSetup:true};
+      needsSetup:!all.some(function(d){ return isSerhat_(d) && d.pinHash; }), canSetup:true};
   },
   setupAdmin: function(args) {
     const code = String(args.code||''), pin = String(args.pin||'');
     if (!/^\d{8}$/.test(code) || !/^\d{6}$/.test(pin)) return {ok:false, token:null, error:'Code 8 Ziffern, PIN 6 Ziffern.'};
+    var pp = pinProblem_(pin, 1); if (pp) return {ok:false, token:null, error:pp};
     const att = attempt_(0);
     if (att && Number(att.lockedUntil) > Date.now()) return {ok:false, token:null, error:'Zu viele Fehlversuche. Bitte 15 Minuten warten.'};
     const expected = PropertiesService.getScriptProperties().getProperty('SETUP_CODE_HASH');
@@ -232,7 +249,7 @@ const ACTIONS = {
       return {ok:false, token:null, error:locked?'Zu viele Fehlversuche. Bitte 15 Minuten warten.':'Einrichtungscode falsch.'};
     }
     clearFails_(0);
-    const admin = drivers_().filter(function(d){ return Number(d.isAdmin)===1; })[0];
+    const admin = drivers_().filter(isSerhat_)[0];
     if (!admin) return {ok:false, token:null, error:'Kein Admin vorhanden.'};
     if (admin.pinHash) return {ok:false, token:null, error:'Admin-PIN ist bereits gesetzt. Bitte einloggen.'};
     updateRow_('Fahrer', admin._row, {pinHash:hashPin_(pin)});
@@ -413,16 +430,18 @@ const ACTIONS = {
     const name = String(args.name||'').trim();
     if (!name) throw new Error('Name fehlt.');
     const pin = String(args.pin||'');
-    if (pin && !/^\d{4,8}$/.test(pin)) throw new Error('PIN 4–8 Ziffern.');
+    if (pin) { var pp2 = pinProblem_(pin, args.id||0); if (pp2) throw new Error(pp2); }
     const vals = {name:name.slice(0,60), vehicle:String(args.vehicle||'').slice(0,60),
-      gender:args.gender==='w'?'w':'m', active:Number(args.active)?1:0, isAdmin:Number(args.isAdmin)?1:0};
+      gender:args.gender==='w'?'w':'m', active:Number(args.active)?1:0, isAdmin:0}; // Admin ist exakt nur Serhat (id 1), siehe unten
     if (pin) vals.pinHash = hashPin_(pin);
     if (args.id) {
       const d = drivers_().filter(function(x){ return Number(x.id)===Number(args.id); })[0];
       if (!d) throw new Error('Fahrer nicht gefunden.');
+      if (isSerhat_(d)) { vals.name='Serhat'; vals.isAdmin=1; vals.active=1; } else { vals.isAdmin=0; if (vals.name.trim().toLowerCase()==='serhat') throw new Error('Name Serhat ist für den Admin reserviert.'); }
       updateRow_('Fahrer', d._row, vals);
     } else {
-      vals.id = nextId_('Fahrer'); vals.pinHash = vals.pinHash || ''; vals.color = '#f2b705'; vals.avatar = 'car'; vals.sort = 99;
+      if (vals.name.trim().toLowerCase()==='serhat') throw new Error('Serhat ist bereits der einzige Admin.');
+      vals.id = nextId_('Fahrer'); vals.isAdmin=0; vals.pinHash = vals.pinHash || ''; vals.color = '#f2b705'; vals.avatar = 'car'; vals.sort = 99;
       sheet_('Fahrer').appendRow(TABLES.Fahrer.map(function(h){ return vals[h]===undefined?'':vals[h]; }));
     }
     return {ok:true};
