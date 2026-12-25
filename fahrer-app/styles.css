@@ -37,3 +37,31 @@ body{background:var(--bg);color:var(--text);font-family:Archivo,system-ui,-apple
 .driver.sel{outline:3px solid var(--accent)}.nav{background:var(--surface);border-top:1px solid var(--border)}.nav button{color:var(--dim);border-radius:0;position:relative}.nav button.on{background:transparent;color:var(--text)}.nav button.on:before{content:"";position:absolute;left:16px;right:16px;top:-8px;height:4px;border-radius:0 0 6px 6px;background:var(--accent)}
 .btn{border-radius:16px}.input{border-color:var(--border);border-radius:12px}.muted,.sub{color:var(--dim)}
 @media(prefers-color-scheme:dark){:root{--bg:#111;--surface:#1e1e1e;--text:#f5f2ea;--dim:#a8a29a;--border:#33302a}body{background:var(--bg);color:var(--text)}.top{background:rgba(17,17,17,.96)}.card,.driver,.pinpad button,.tiles button,.cal div,.cal button,.input,.btn.ghost,.nav{background:var(--surface);color:var(--text);border-color:var(--border)}.msg{background:var(--surface);border-color:var(--border)}}
+
+
+/* Native iOS app shell v1.4.0 */
+html,body{width:100%;height:100%;height:100dvh;overflow:hidden;overscroll-behavior:none;position:fixed;inset:0}
+body{-webkit-text-size-adjust:100%;touch-action:manipulation;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+input,textarea,select{font-size:16px!important;user-select:text;-webkit-user-select:text}
+#app{height:100dvh;overflow:hidden;display:flex;flex-direction:column}
+.boot-screen{height:100dvh;display:grid;place-content:center;text-align:center;font-family:-apple-system,system-ui,sans-serif}
+.top{position:relative;flex:0 0 auto;padding-top:env(safe-area-inset-top)}
+main.wrap{flex:1 1 auto;min-height:0;width:100%;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:calc(92px + env(safe-area-inset-bottom))}
+main.wrap::-webkit-scrollbar,.auth-screen::-webkit-scrollbar,*::-webkit-scrollbar{width:0!important;height:0!important;display:none!important}
+*{scrollbar-width:none!important}
+.nav{position:fixed}
+.auth-screen{height:100dvh;max-width:520px;width:100%;margin:0 auto;padding:calc(14px + env(safe-area-inset-top)) 18px calc(14px + env(safe-area-inset-bottom));display:flex;flex-direction:column;overflow:hidden;background:var(--bg)}
+.auth-brand{display:flex;align-items:center;gap:12px;flex:0 0 auto}.auth-brand .logo{width:52px;height:52px;border-radius:15px}.auth-brand h1{font-size:25px;margin:0;letter-spacing:-.02em}.auth-brand p{margin:2px 0 0;color:var(--dim);font-weight:700}
+.auth-panel{flex:1;min-height:0;display:flex;flex-direction:column;padding-top:18px}
+.auth-title h2,.pin-head h2{font-size:30px;margin:0;letter-spacing:-.03em}.auth-title p,.pin-head p{color:var(--dim);margin:4px 0 14px;font-weight:650}
+.auth-panel .drivergrid{flex:1;min-height:0;grid-template-columns:1fr 1fr;grid-auto-rows:minmax(0,1fr);gap:8px}
+.auth-panel .driver{min-height:0;padding:8px 10px;border-radius:16px;gap:8px}.auth-panel .driver .avatar{width:36px;height:36px;font-size:13px}.auth-panel .driver span{display:grid;min-width:0}.auth-panel .driver b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.auth-panel .driver small{color:var(--dim);font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.auth-panel .driver i{margin-left:auto;font-style:normal;color:#8a6500;font-weight:900}
+.auth-primary{flex:0 0 auto;width:100%;min-height:56px;margin-top:14px;border-radius:17px;font-size:18px}
+.pin-panel{justify-content:flex-start}.pin-head{display:flex;align-items:center;gap:12px}.pin-head .avatar{width:52px;height:52px}
+.pindots{height:48px;display:grid;place-items:center;font-size:28px;letter-spacing:.32em;text-indent:.32em}
+.pinpad{flex:1;min-height:0;grid-template-rows:repeat(4,minmax(0,1fr));gap:9px;max-height:430px}
+.pinpad button{min-height:0;border-radius:18px;font-size:27px;padding:0}.pinpad .pin-side{font-size:16px;color:var(--dim)}
+.auth-link{border:0;background:transparent;color:var(--text);font-weight:800;padding:13px 8px 0}
+.auth-error{flex:0 0 auto;margin:12px 0 0;padding:10px 12px}
+@media(max-height:700px){.auth-brand .logo{width:44px;height:44px}.auth-brand h1{font-size:22px}.auth-panel{padding-top:12px}.auth-title h2,.pin-head h2{font-size:25px}.auth-title p,.pin-head p{margin-bottom:9px}.pindots{height:38px}.auth-primary{min-height:50px;margin-top:10px}.pinpad{gap:7px}}
+@media(min-width:700px){.auth-screen{max-width:560px}.wrap{max-width:760px}}

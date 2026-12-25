@@ -5,13 +5,13 @@ const KIND = {urlaub:'Urlaub',ferien:'Ferien',krank:'Krank',frei:'Frei'};
 const COLORS = ['#f2b705','#2563eb','#db2777','#7c3aed','#059669','#0891b2','#ea580c','#65a30d','#111111','#b42318'];
 let apiUrl = (window.TAXI_APP_CONFIG && window.TAXI_APP_CONFIG.API_URL) || localStorage.getItem('taxi-api-url') || '';
 let token = localStorage.getItem('taxi-token') || '';
-let boot = null, state = null, tab = 'start', selectedDriver = null, pin = '', setupStep = false;
+let boot = null, state = null, tab = 'start', selectedDriver = null, pin = '', setupStep = false, loginStep = 'drivers';
 let chatDriver = null, pendingImage = null, calCursor = null, watchId = null, wakeLock = null, lastLocSent = 0, locStatus = 'aus';
 let busy = false, notice = '', error = '', lastSync = 0, backendVersion = '', formDrafts = {};
 let legacyMode=false, legacyPin=sessionStorage.getItem('taxi-legacy-pin')||'', legacyName=localStorage.getItem('taxi-legacy-name')||'';
 const LEGACY_DRIVERS=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,gender:'m',color:COLORS[i%COLORS.length],avatar:'car',pin:'gesetzt'}));
 function legacyStore(k,v){const key='taxi-legacy-'+k;if(v===undefined){try{return JSON.parse(localStorage.getItem(key)||'null')}catch(e){return null}}localStorage.setItem(key,JSON.stringify(v));return v}
-function legacyState(){const me=LEGACY_DRIVERS.find(d=>d.name===legacyName)||LEGACY_DRIVERS[0];const local=legacyStore('state')||{};return {me,drivers:LEGACY_DRIVERS,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.3.0',apiVersion:2}}
+function legacyState(){const me=LEGACY_DRIVERS.find(d=>d.name===legacyName)||LEGACY_DRIVERS[0];const local=legacyStore('state')||{};return {me,drivers:LEGACY_DRIVERS,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.4.0',apiVersion:2}}
 function saveLegacy(mut){const st=legacyState();mut(st);legacyStore('state',{events:st.events,orders:st.orders,vacations:st.vacations,messages:st.messages,locations:st.locations});return st}
 
 function requestId(){
@@ -41,7 +41,7 @@ async function api(action, args = {}) {
   if(!data||typeof data.ok!=='boolean') throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.');
   if(data.api==='API2' && !('result' in data)){
     legacyMode=true; backendVersion=data.version||'1.2'; lastSync=Date.now();
-    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.3.0',apiVersion:2};
+    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.4.0',apiVersion:2};
     if(action==='login'){
       const d=LEGACY_DRIVERS.find(x=>x.id===Number(args.driverId));
       const r=await legacyFetch({action:'login',name:d?d.name:'',pin:args.pin});
@@ -163,22 +163,25 @@ function renderLogin(){
   if(needsSetup && !selectedDriver) selectedDriver = (drivers.find(d=>d.isAdmin)||{}).id || null;
   const chosen = drivers.find(d=>d.id===selectedDriver);
   const maxPin = needsSetup && !setupStep ? 8 : 6;
-  $app.innerHTML = `<div class="wrap"><section class="card">
-    <img class="logo" src="../icon-192.png" alt="Taxi">
-    <h1>${needsSetup?'Admin App einrichten':'Fahrer App'}</h1>
-    <p class="muted">Taxi-Zentrum · Serhat Admin · Fahrer melden sich mit Name und PIN an.</p>
-    ${error?`<div class="error">${esc(error)}</div>`:''}${notice?`<div class="ok">${esc(notice)}</div>`:''}
-    ${needsSetup?`<p><b>Erste Einrichtung:</b> ${setupStep?'Jetzt eigene 6-stellige Admin-PIN wählen.':'8-stelligen Einrichtungscode aus dem Apps-Script-Protokoll eingeben.'}</p>`:`
-    <div class="drivergrid">${drivers.map(d=>`<button class="driver ${d.id===selectedDriver?'sel':''}" onclick="chooseDriver(${d.id})">${avatar(d)}<span>${esc(d.name)}<br><small class="muted">${esc(d.vehicle||'')}</small></span></button>`).join('')}</div>`}
-    ${chosen?`<h2 style="text-align:center;margin-top:20px">${esc(chosen.name)}</h2><div class="pindots">${'●'.repeat(pin.length)||'○ ○ ○ ○'}</div>
-    <div class="pinpad">${[1,2,3,4,5,6,7,8,9].map(n=>`<button onclick="pinKey('${n}',${maxPin})">${n}</button>`).join('')}
-      <button onclick="pin='';render()">Löschen</button><button onclick="pinKey('0',${maxPin})">0</button>
-      <button onclick="pin=pin.slice(0,-1);render()">⌫</button></div>
-    <button class="btn" style="width:100%;margin-top:14px" ${busy?'disabled':''} onclick="submitPin()">${needsSetup?(setupStep?'Admin-PIN speichern':'Weiter'):'Einloggen'}</button>`:''}
-    ${installHelp(needsSetup?'Admin App':'Fahrer App')}
-  </section></div>`;
+  const showDrivers = !needsSetup && (loginStep==='drivers' || !chosen);
+  const pinBlock = `<div class="pin-head">${chosen?avatar(chosen):''}<div><h2>${needsSetup?'Admin einrichten':esc(chosen?chosen.name:'PIN')}</h2><p>${needsSetup?(setupStep?'Eigene 6-stellige Admin-PIN wählen':'8-stelligen Einrichtungscode eingeben'):'PIN eingeben'}</p></div></div>
+    <div class="pindots" aria-label="PIN">${pin?'●'.repeat(pin.length):'○ ○ ○ ○'}</div>
+    <div class="pinpad">${[1,2,3,4,5,6,7,8,9].map(n=>`<button type="button" onclick="pinKey('${n}',${maxPin})">${n}</button>`).join('')}
+      <button type="button" class="pin-side" onclick="pin='';render()">Löschen</button><button type="button" onclick="pinKey('0',${maxPin})">0</button>
+      <button type="button" class="pin-side" aria-label="Letzte Ziffer löschen" onclick="pin=pin.slice(0,-1);render()">⌫</button></div>
+    <button type="button" class="btn auth-primary" ${busy?'disabled':''} onclick="submitPin()">${needsSetup?(setupStep?'Admin-PIN speichern':'Weiter'):'Einloggen'}</button>
+    ${!needsSetup?`<button type="button" class="auth-link" onclick="loginStep='drivers';pin='';error='';render()">Fahrer wechseln</button>`:''}`;
+  const driverBlock = `<div class="auth-title"><h2>Wer fährt?</h2><p>Fahrer auswählen</p></div>
+    <div class="drivergrid">${drivers.map(d=>`<button type="button" class="driver ${d.id===selectedDriver?'sel':''}" onclick="chooseDriver(${d.id})">${avatar(d)}<span><b>${esc(d.name)}</b><small>${esc(d.vehicle||'')}</small></span><i>${d.id===selectedDriver?'✓':''}</i></button>`).join('')}</div>
+    <button type="button" class="btn auth-primary" ${chosen?'':'disabled'} onclick="loginStep='pin';pin='';error='';render()">Weiter</button>`;
+  $app.innerHTML = `<main class="auth-screen">
+    <header class="auth-brand"><img class="logo" src="../icon-192.png" alt="Taxi"><div><h1>${needsSetup?'Admin App':'Fahrer App'}</h1><p>Taxi-Zentrum</p></div></header>
+    ${error?`<div class="error auth-error">${esc(error)}</div>`:''}${notice?`<div class="ok auth-error">${esc(notice)}</div>`:''}
+    <section class="auth-panel ${showDrivers?'drivers-panel':'pin-panel'}">${showDrivers?driverBlock:pinBlock}</section>
+  </main>`;
 }
 window.chooseDriver = id => { selectedDriver=id; pin=''; error=''; render(); };
+window.loginStepTo = step => { loginStep=step; pin=''; error=''; render(); };
 window.pinKey = (n,max) => { if(pin.length<max) pin+=n; render(); };
 window.submitPin = async function(){
   if(busy) return; busy=true; error=''; render();
@@ -471,7 +474,9 @@ window.saveAvatar=avatar=>act(()=>api('profileUpdate',{token,color:state.me.colo
 window.checkUpdate=async function(){
   notice='Update-Prüfung läuft …'; render();
   try{
-    if('serviceWorker' in navigator){ const reg=await navigator.serviceWorker.getRegistration(); if(reg) await reg.update(); }
+    document.addEventListener('gesturestart',e=>e.preventDefault());
+document.addEventListener('dblclick',e=>e.preventDefault());
+if('serviceWorker' in navigator){ const reg=await navigator.serviceWorker.getRegistration(); if(reg) await reg.update(); }
     notice='App ist aktuell oder lädt die neue Version im Hintergrund.';
   }catch(e){ error='Update-Prüfung nicht möglich. Internet prüfen.'; }
   render();
@@ -506,5 +511,7 @@ setInterval(()=>{ if(token&&document.visibilityState==='visible'&&!busy) refresh
 document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible'&&token) refresh().catch(()=>{}); });
 window.addEventListener('online',()=>{ render(); if(token) refresh().catch(()=>{}); });
 window.addEventListener('offline',()=>render());
+document.addEventListener('gesturestart',e=>e.preventDefault());
+document.addEventListener('dblclick',e=>e.preventDefault());
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 loadAll();
