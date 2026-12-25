@@ -1,0 +1,446 @@
+/**
+ * Taxi-Zentrum Fahrer App / Admin App
+ * Backend: Google Apps Script + Google Sheet + Drive (Bilder)
+ * Keine Kosten, keine Passwörter im Code.
+ * setup() einmal ausführen: erstellt Sheet, Fahrer und Einrichtungscode.
+ * Der Einrichtungscode steht nur im Ausführungsprotokoll und in Script Properties.
+ */
+const TZ = 'Europe/Berlin';
+const SEED = [
+  [1,'Serhat','Dispo / Admin','m','#111111','crown','',1,1,0],
+  [2,'Ilker','Wagen 1','m','#f2b705','car','',0,1,1],
+  [3,'Faiz','Wagen 2','m','#2563eb','star','',0,1,2],
+  [4,'Monika','Wagen 3','w','#db2777','sun','',0,1,3],
+  [5,'Anna','Wagen 4','w','#7c3aed','moon','',0,1,4],
+  [6,'Robert','Wagen 5','m','#059669','shield','',0,1,5],
+  [7,'Rifat','Wagen 5','m','#0891b2','zap','',0,1,6],
+  [8,'Ala','Wagen 6','m','#ea580c','flag','',0,1,7],
+  [9,'Necati Akbas','Wagen 7','m','#65a30d','compass','',0,1,8],
+  [10,'Georg','Wagen 8','m','#9333ea','anchor','',0,1,9],
+  [11,'Mohammed','Wagen 9 · KTS/RE','m','#0f766e','heart','',0,1,10]
+];
+const TABLES = {
+  Fahrer:['id','name','vehicle','gender','color','avatar','pinHash','isAdmin','active','sort'],
+  Sitzungen:['tokenHash','driverId','expiresAt'],
+  Schicht:['id','driverId','type','at','atText'],
+  Urlaub:['id','driverId','fromDay','toDay','kind','status','note','createdAt'],
+  Auftraege:['id','driverId','title','details','pickupAt','fromPlace','toPlace','status','createdAt'],
+  Nachrichten:['id','driverId','direction','text','imageFileId','readByAdmin','readByDriver','createdAt'],
+  Standorte:['driverId','lat','lng','accuracy','speed','heading','updatedAt'],
+  LoginVersuche:['driverId','fails','lockedUntil']
+};
+
+function setup() {
+  const props = PropertiesService.getScriptProperties();
+  let ss;
+  const existingId = props.getProperty('SHEET_ID');
+  if (existingId) {
+    try { ss = SpreadsheetApp.openById(existingId); } catch (e) { ss = null; }
+  }
+  if (!ss) {
+    ss = SpreadsheetApp.create('Taxi Fahrer App – Datenbank');
+    props.setProperty('SHEET_ID', ss.getId());
+  }
+  Object.keys(TABLES).forEach(function(name){ ensureSheet_(ss, name, TABLES[name]); });
+  const drivers = sheet_('Fahrer');
+  if (drivers.getLastRow() < 2) {
+    drivers.getRange(2,1,SEED.length,SEED[0].length).setValues(SEED);
+  }
+  if (!props.getProperty('SETUP_CODE_HASH')) {
+    const code = String(Math.floor(10000000 + Math.random()*90000000));
+    props.setProperty('SETUP_CODE_HASH', hash_('taxi-setup:' + code));
+    Logger.log('EINRICHTUNGSCODE (nur Serhat, einmalig): ' + code);
+  } else {
+    Logger.log('Einrichtungscode existiert bereits. Falls verloren: resetSetupCode() ausführen.');
+  }
+  if (!props.getProperty('IMAGE_FOLDER_ID')) {
+    const folder = DriveApp.createFolder('Taxi Fahrer App – Bilder');
+    props.setProperty('IMAGE_FOLDER_ID', folder.getId());
+  }
+  Logger.log('Sheet: ' + ss.getUrl());
+  return 'Bereit. Sheet: ' + ss.getUrl();
+}
+
+function resetSetupCode() {
+  const code = String(Math.floor(10000000 + Math.random()*90000000));
+  PropertiesService.getScriptProperties().setProperty('SETUP_CODE_HASH', hash_('taxi-setup:' + code));
+  Logger.log('NEUER EINRICHTUNGSCODE (nur Serhat, einmalig): ' + code);
+  return 'Neuer Einrichtungscode steht im Ausführungsprotokoll.';
+}
+
+function doGet() {
+  return json_({ok:true, app:'Taxi Fahrer App', version:'1.0.0', time:new Date().toISOString()});
+}
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    const action = String(body.action || '');
+    const args = body.args || {};
+    const fn = ACTIONS[action];
+    if (!fn) throw new Error('Unbekannte Aktion: ' + action);
+    return json_({ok:true, result:fn(args)});
+  } catch (err) {
+    return json_({ok:false, error:String(err && err.message || err)});
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+function ss_() {
+  const id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
+  if (!id) throw new Error('Backend nicht eingerichtet. In Apps Script setup() ausführen.');
+  return SpreadsheetApp.openById(id);
+}
+function ensureSheet_(ss, name, headers) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0) {
+    sh.getRange(1,1,1,headers.length).setValues([headers]);
+    sh.setFrozenRows(1);
+    sh.getRange(1,1,1,headers.length).setFontWeight('bold').setBackground('#f2b705');
+  }
+  return sh;
+}
+function sheet_(name) { return ensureSheet_(ss_(), name, TABLES[name]); }
+function rows_(name) {
+  const sh = sheet_(name);
+  const values = sh.getDataRange().getValues();
+  const head = values[0] || TABLES[name];
+  return values.slice(1).filter(function(r){ return r.some(function(v){ return v !== ''; }); })
+    .map(function(r, i){
+      const o = {_row:i+2};
+      head.forEach(function(h, j){ o[h] = r[j]; });
+      return o;
+    });
+}
+function append_(name, obj) {
+  const head = TABLES[name];
+  const id = obj.id || nextId_(name);
+  obj.id = id;
+  sheet_(name).appendRow(head.map(function(h){ return obj[h] === undefined ? '' : obj[h]; }));
+  return id;
+}
+function nextId_(name) {
+  const rows = rows_(name);
+  return rows.reduce(function(m,r){ return Math.max(m, Number(r.id)||0); }, 0) + 1;
+}
+function updateRow_(name, rowNumber, patch) {
+  const sh = sheet_(name);
+  const head = TABLES[name];
+  Object.keys(patch).forEach(function(k){
+    const col = head.indexOf(k) + 1;
+    if (col > 0) sh.getRange(rowNumber, col).setValue(patch[k]);
+  });
+}
+function deleteRow_(name, rowNumber) { sheet_(name).deleteRow(rowNumber); }
+function hash_(s) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8)).replace(/=+$/,'');
+}
+function randomToken_() {
+  return Utilities.getUuid().replace(/-/g,'') + Utilities.getUuid().replace(/-/g,'');
+}
+function hashPin_(pin) {
+  const salt = Utilities.getUuid();
+  return salt + ':' + hash_(salt + ':' + pin);
+}
+function checkPin_(stored, pin) {
+  if (!stored || String(stored).indexOf(':') < 0) return false;
+  const parts = String(stored).split(':');
+  return hash_(parts[0] + ':' + pin) === parts[1];
+}
+function drivers_() {
+  return rows_('Fahrer').sort(function(a,b){ return Number(a.sort)-Number(b.sort); });
+}
+function publicDriver_(d, full) {
+  const o = {id:Number(d.id), name:String(d.name), vehicle:d.vehicle || null, gender:String(d.gender||'m'),
+    color:String(d.color||'#f2b705'), avatar:String(d.avatar||'car'), isAdmin:Number(d.isAdmin)||0};
+  if (full) { o.pin = d.pinHash ? 'gesetzt' : ''; o.active = Number(d.active)||0; }
+  return o;
+}
+function makeSession_(driverId) {
+  const token = randomToken_();
+  sheet_('Sitzungen').appendRow([hash_(token), Number(driverId), Date.now() + 60*24*60*60*1000]);
+  return token;
+}
+function auth_(token) {
+  if (!token) throw new Error('Sitzung abgelaufen. Bitte neu einloggen.');
+  const h = hash_(String(token));
+  const s = rows_('Sitzungen').filter(function(r){ return r.tokenHash === h; })[0];
+  if (!s || Number(s.expiresAt) < Date.now()) throw new Error('Sitzung abgelaufen. Bitte neu einloggen.');
+  const d = drivers_().filter(function(x){ return Number(x.id) === Number(s.driverId); })[0];
+  if (!d || Number(d.active) !== 1) throw new Error('Konto nicht aktiv.');
+  return d;
+}
+function authAdmin_(token) {
+  const d = auth_(token);
+  if (Number(d.isAdmin) !== 1) throw new Error('Nur für Admin / Dispo.');
+  return d;
+}
+function attempt_(driverId) {
+  return rows_('LoginVersuche').filter(function(r){ return Number(r.driverId) === Number(driverId); })[0] || null;
+}
+function recordFail_(driverId) {
+  const att = attempt_(driverId);
+  const fails = (att ? Number(att.fails)||0 : 0) + 1;
+  const lockedUntil = fails >= 5 ? Date.now() + 15*60*1000 : 0;
+  if (att) updateRow_('LoginVersuche', att._row, {fails:lockedUntil?0:fails, lockedUntil:lockedUntil});
+  else sheet_('LoginVersuche').appendRow([Number(driverId), lockedUntil?0:fails, lockedUntil]);
+  return lockedUntil;
+}
+function clearFails_(driverId) {
+  const att = attempt_(driverId);
+  if (att) updateRow_('LoginVersuche', att._row, {fails:0, lockedUntil:0});
+}
+function lastShiftType_(driverId) {
+  const ev = rows_('Schicht').filter(function(r){ return Number(r.driverId) === Number(driverId); })
+    .sort(function(a,b){ return Number(b.at)-Number(a.at); });
+  return ev.length ? String(ev[0].type) : 'none';
+}
+function clearLocation_(driverId) {
+  const rows = rows_('Standorte').filter(function(r){ return Number(r.driverId) === Number(driverId); });
+  rows.sort(function(a,b){ return b._row-a._row; }).forEach(function(r){ deleteRow_('Standorte', r._row); });
+}
+function imageData_(fileId) {
+  if (!fileId) return null;
+  try {
+    const blob = DriveApp.getFileById(String(fileId)).getBlob();
+    if (blob.getBytes().length > 2500000) return null;
+    return 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
+  } catch (e) { return null; }
+}
+
+const ACTIONS = {
+  bootstrap: function() {
+    const all = drivers_().filter(function(d){ return Number(d.active) === 1; });
+    return {drivers:all.map(function(d){ return publicDriver_(d,false); }),
+      needsSetup:!all.some(function(d){ return Number(d.isAdmin)===1 && d.pinHash; }), canSetup:true};
+  },
+  setupAdmin: function(args) {
+    const code = String(args.code||''), pin = String(args.pin||'');
+    if (!/^\d{8}$/.test(code) || !/^\d{6}$/.test(pin)) return {ok:false, token:null, error:'Code 8 Ziffern, PIN 6 Ziffern.'};
+    const att = attempt_(0);
+    if (att && Number(att.lockedUntil) > Date.now()) return {ok:false, token:null, error:'Zu viele Fehlversuche. Bitte 15 Minuten warten.'};
+    const expected = PropertiesService.getScriptProperties().getProperty('SETUP_CODE_HASH');
+    if (!expected || hash_('taxi-setup:' + code) !== expected) {
+      const locked = recordFail_(0);
+      return {ok:false, token:null, error:locked?'Zu viele Fehlversuche. Bitte 15 Minuten warten.':'Einrichtungscode falsch.'};
+    }
+    clearFails_(0);
+    const admin = drivers_().filter(function(d){ return Number(d.isAdmin)===1; })[0];
+    if (!admin) return {ok:false, token:null, error:'Kein Admin vorhanden.'};
+    if (admin.pinHash) return {ok:false, token:null, error:'Admin-PIN ist bereits gesetzt. Bitte einloggen.'};
+    updateRow_('Fahrer', admin._row, {pinHash:hashPin_(pin)});
+    PropertiesService.getScriptProperties().deleteProperty('SETUP_CODE_HASH');
+    return {ok:true, token:makeSession_(admin.id), error:null};
+  },
+  login: function(args) {
+    const d = drivers_().filter(function(x){ return Number(x.id) === Number(args.driverId); })[0];
+    if (!d || Number(d.active) !== 1) return {ok:false, token:null, error:'Konto nicht aktiv.'};
+    if (!d.pinHash) return {ok:false, token:null, error:'Für dich ist noch keine PIN gesetzt. Bitte Dispo fragen.'};
+    const att = attempt_(d.id);
+    if (att && Number(att.lockedUntil) > Date.now()) return {ok:false, token:null, error:'Zu viele Fehlversuche. Bitte 15 Minuten warten.'};
+    if (!checkPin_(d.pinHash, String(args.pin||'').trim())) {
+      const locked = recordFail_(d.id);
+      return {ok:false, token:null, error:locked?'Zu viele Fehlversuche. Bitte 15 Minuten warten.':'PIN falsch. Bitte prüfen oder Dispo fragen.'};
+    }
+    clearFails_(d.id);
+    return {ok:true, token:makeSession_(d.id), error:null};
+  },
+  logout: function(args) {
+    const h = hash_(String(args.token||''));
+    const rows = rows_('Sitzungen').filter(function(r){ return r.tokenHash === h; });
+    rows.forEach(function(r){ clearLocation_(r.driverId); });
+    rows.sort(function(a,b){ return b._row-a._row; }).forEach(function(r){ deleteRow_('Sitzungen', r._row); });
+    return {ok:true};
+  },
+  state: function(args) {
+    const me = auth_(args.token);
+    const isAdmin = Number(me.isAdmin) === 1;
+    const all = drivers_();
+    const nameOf = function(id){ const d=all.filter(function(x){return Number(x.id)===Number(id);})[0]; return d?String(d.name):'Fahrer'; };
+    const since = Date.now() - 92*24*60*60*1000;
+    const events = rows_('Schicht').filter(function(e){ return Number(e.at) > since && (isAdmin || Number(e.driverId)===Number(me.id)); })
+      .sort(function(a,b){ return Number(a.at)-Number(b.at); })
+      .map(function(e){ return {id:Number(e.id), driverId:Number(e.driverId), type:String(e.type), at:Number(e.at)}; });
+    const lastType = {};
+    rows_('Schicht').sort(function(a,b){return Number(a.at)-Number(b.at);}).forEach(function(e){ lastType[e.driverId]=String(e.type); });
+    const locations = [];
+    rows_('Standorte').forEach(function(l){
+      const t = lastType[l.driverId];
+      if (t !== 'start' && t !== 'resume') { clearLocation_(l.driverId); return; }
+      if (isAdmin || Number(l.driverId)===Number(me.id)) locations.push({
+        driverId:Number(l.driverId), lat:Number(l.lat), lng:Number(l.lng), accuracy:Number(l.accuracy)||0,
+        speed:l.speed===''?null:Number(l.speed), heading:l.heading===''?null:Number(l.heading), updatedAt:Number(l.updatedAt)});
+    });
+    return {
+      me:publicDriver_(me,true),
+      drivers:all.map(function(d){ return publicDriver_(d,true); }),
+      events:events,
+      vacations:rows_('Urlaub').filter(function(v){ return isAdmin || Number(v.driverId)===Number(me.id) || v.status==='genehmigt'; })
+        .sort(function(a,b){ return Number(b.createdAt)-Number(a.createdAt); })
+        .map(function(v){ return {id:Number(v.id), driverId:Number(v.driverId), driverName:nameOf(v.driverId),
+          fromDay:String(v.fromDay), toDay:String(v.toDay), kind:String(v.kind), status:String(v.status), note:v.note||null}; }),
+      orders:rows_('Auftraege').filter(function(o){ return isAdmin || o.driverId==='' || Number(o.driverId)===Number(me.id); })
+        .sort(function(a,b){ return Number(b.createdAt)-Number(a.createdAt); }).slice(0,200)
+        .map(function(o){ return {id:Number(o.id), driverId:o.driverId===''?null:Number(o.driverId), title:String(o.title),
+          details:o.details||null, pickupAt:o.pickupAt||null, fromPlace:o.fromPlace||null, toPlace:o.toPlace||null,
+          status:String(o.status), createdAt:Number(o.createdAt)}; }),
+      messages:rows_('Nachrichten').filter(function(m){ return isAdmin || Number(m.driverId)===Number(me.id); })
+        .sort(function(a,b){ return Number(a.createdAt)-Number(b.createdAt); }).slice(-300)
+        .map(function(m){ return {id:Number(m.id), driverId:Number(m.driverId), driverName:nameOf(m.driverId),
+          direction:String(m.direction), text:String(m.text||''), imageUrl:imageData_(m.imageFileId),
+          readByAdmin:Number(m.readByAdmin)||0, readByDriver:Number(m.readByDriver)||0, createdAt:Number(m.createdAt)}; }),
+      locations:locations
+    };
+  },
+  shift: function(args) {
+    const me = auth_(args.token);
+    const type = String(args.type||'');
+    const last = lastShiftType_(me.id);
+    const valid = {start:['none','end'], pause:['start','resume'], resume:['pause'], end:['start','resume','pause']};
+    if (!valid[type] || valid[type].indexOf(last) < 0) return {ok:false, error:'Das geht in diesem Status nicht.'};
+    const now = Date.now();
+    append_('Schicht', {driverId:Number(me.id), type:type, at:now,
+      atText:Utilities.formatDate(new Date(now), TZ, 'dd.MM.yyyy HH:mm:ss')});
+    if (type === 'pause' || type === 'end') clearLocation_(me.id);
+    return {ok:true, error:null};
+  },
+  locationUpdate: function(args) {
+    const me = auth_(args.token);
+    const last = lastShiftType_(me.id);
+    if (last !== 'start' && last !== 'resume') { clearLocation_(me.id); return {ok:false, error:'Standort nur während der Schicht.'}; }
+    const vals = {driverId:Number(me.id), lat:Number(args.lat), lng:Number(args.lng), accuracy:Number(args.accuracy)||0,
+      speed:args.speed==null?'':Number(args.speed), heading:args.heading==null?'':Number(args.heading), updatedAt:Date.now()};
+    if (!(vals.lat>=-90&&vals.lat<=90&&vals.lng>=-180&&vals.lng<=180)) return {ok:false,error:'Standort ungültig.'};
+    const existing = rows_('Standorte').filter(function(r){ return Number(r.driverId)===Number(me.id); })[0];
+    if (existing) updateRow_('Standorte', existing._row, vals);
+    else sheet_('Standorte').appendRow(TABLES.Standorte.map(function(h){ return vals[h]; }));
+    return {ok:true, error:null};
+  },
+  locationStop: function(args) { const me=auth_(args.token); clearLocation_(me.id); return {ok:true}; },
+  vacationCreate: function(args) {
+    const me = auth_(args.token);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(args.fromDay) || !/^\d{4}-\d{2}-\d{2}$/.test(args.toDay)) return {ok:false,error:'Datum prüfen.'};
+    if (args.toDay < args.fromDay) return {ok:false,error:'Bis-Datum liegt vor Von-Datum.'};
+    if (['urlaub','ferien','krank','frei'].indexOf(args.kind)<0) return {ok:false,error:'Art prüfen.'};
+    append_('Urlaub', {driverId:Number(me.id), fromDay:args.fromDay, toDay:args.toDay, kind:args.kind,
+      status:Number(me.isAdmin)===1?'genehmigt':'beantragt', note:String(args.note||'').slice(0,300), createdAt:Date.now()});
+    return {ok:true,error:null};
+  },
+  vacationDecide: function(args) {
+    const me = auth_(args.token);
+    const v = rows_('Urlaub').filter(function(x){ return Number(x.id)===Number(args.id); })[0];
+    if (!v) return {ok:false};
+    if (args.action === 'loeschen') {
+      if (Number(me.isAdmin)!==1 && Number(v.driverId)!==Number(me.id)) throw new Error('Nicht erlaubt.');
+      deleteRow_('Urlaub', v._row);
+    } else {
+      if (Number(me.isAdmin)!==1) throw new Error('Nur Admin.');
+      if (['genehmigt','abgelehnt'].indexOf(args.action)<0) throw new Error('Aktion ungültig.');
+      updateRow_('Urlaub', v._row, {status:args.action});
+    }
+    return {ok:true};
+  },
+  orderCreate: function(args) {
+    authAdmin_(args.token);
+    if (!String(args.title||'').trim()) throw new Error('Titel fehlt.');
+    append_('Auftraege', {driverId:args.driverId==null?'':Number(args.driverId), title:String(args.title).slice(0,160),
+      details:String(args.details||'').slice(0,600), pickupAt:String(args.pickupAt||''), fromPlace:String(args.fromPlace||'').slice(0,200),
+      toPlace:String(args.toPlace||'').slice(0,200), status:'offen', createdAt:Date.now()});
+    return {ok:true};
+  },
+  orderStatus: function(args) {
+    const me = auth_(args.token);
+    const o = rows_('Auftraege').filter(function(x){ return Number(x.id)===Number(args.id); })[0];
+    if (!o) return {ok:false};
+    if (args.status === 'loeschen') {
+      if (Number(me.isAdmin)!==1) throw new Error('Nur Admin.');
+      deleteRow_('Auftraege', o._row);
+    } else {
+      if (['offen','angenommen','erledigt','abgesagt'].indexOf(args.status)<0) throw new Error('Status ungültig.');
+      if (Number(me.isAdmin)!==1 && o.driverId!=='' && Number(o.driverId)!==Number(me.id)) throw new Error('Auftrag gehört einem anderen Fahrer.');
+      updateRow_('Auftraege', o._row, {status:args.status, driverId:o.driverId===''?Number(me.id):o.driverId});
+    }
+    return {ok:true};
+  },
+  messageSend: function(args) {
+    const me = auth_(args.token);
+    const text = String(args.text||'').trim().slice(0,1000);
+    if (!text && !args.image) return {ok:false,error:'Bitte Text schreiben oder Bild wählen.'};
+    const isAdmin = Number(me.isAdmin)===1;
+    const target = isAdmin ? Number(args.driverId || me.id) : Number(me.id);
+    let fileId = '';
+    if (args.image) {
+      if (['image/jpeg','image/png','image/webp'].indexOf(args.image.mimeType)<0) return {ok:false,error:'Nur JPG, PNG oder WebP.'};
+      if (String(args.image.dataBase64||'').length > 8000000) return {ok:false,error:'Bild zu groß.'};
+      const props = PropertiesService.getScriptProperties();
+      let folderId = props.getProperty('IMAGE_FOLDER_ID');
+      let folder;
+      if (folderId) { try { folder = DriveApp.getFolderById(folderId); } catch(e) { folder = null; } }
+      if (!folder) { folder = DriveApp.createFolder('Taxi Fahrer App – Bilder'); props.setProperty('IMAGE_FOLDER_ID', folder.getId()); }
+      const ext = args.image.mimeType === 'image/png' ? 'png' : (args.image.mimeType === 'image/webp' ? 'webp' : 'jpg');
+      const blob = Utilities.newBlob(Utilities.base64Decode(args.image.dataBase64), args.image.mimeType,
+        'fahrer-' + target + '-' + Utilities.formatDate(new Date(), TZ, 'yyyyMMdd-HHmmss') + '.' + ext);
+      fileId = folder.createFile(blob).getId();
+    }
+    append_('Nachrichten', {driverId:target, direction:isAdmin?'von_dispo':'an_dispo', text:text, imageFileId:fileId,
+      readByAdmin:isAdmin?1:0, readByDriver:isAdmin?0:1, createdAt:Date.now()});
+    return {ok:true,error:null};
+  },
+  messageRead: function(args) {
+    const me = auth_(args.token);
+    const isAdmin = Number(me.isAdmin)===1;
+    rows_('Nachrichten').forEach(function(m){
+      if (isAdmin && args.driverId && Number(m.driverId)===Number(args.driverId)) updateRow_('Nachrichten', m._row, {readByAdmin:1});
+      else if (!isAdmin && Number(m.driverId)===Number(me.id)) updateRow_('Nachrichten', m._row, {readByDriver:1});
+    });
+    return {ok:true};
+  },
+  profileUpdate: function(args) {
+    const me = auth_(args.token);
+    if (!/^#[0-9a-fA-F]{6}$/.test(String(args.color||''))) throw new Error('Farbe ungültig.');
+    updateRow_('Fahrer', me._row, {color:args.color, avatar:String(args.avatar||'car').slice(0,20)});
+    return {ok:true};
+  },
+  driverSave: function(args) {
+    authAdmin_(args.token);
+    const name = String(args.name||'').trim();
+    if (!name) throw new Error('Name fehlt.');
+    const pin = String(args.pin||'');
+    if (pin && !/^\d{4,8}$/.test(pin)) throw new Error('PIN 4–8 Ziffern.');
+    const vals = {name:name.slice(0,60), vehicle:String(args.vehicle||'').slice(0,60),
+      gender:args.gender==='w'?'w':'m', active:Number(args.active)?1:0, isAdmin:Number(args.isAdmin)?1:0};
+    if (pin) vals.pinHash = hashPin_(pin);
+    if (args.id) {
+      const d = drivers_().filter(function(x){ return Number(x.id)===Number(args.id); })[0];
+      if (!d) throw new Error('Fahrer nicht gefunden.');
+      updateRow_('Fahrer', d._row, vals);
+    } else {
+      vals.id = nextId_('Fahrer'); vals.pinHash = vals.pinHash || ''; vals.color = '#f2b705'; vals.avatar = 'car'; vals.sort = 99;
+      sheet_('Fahrer').appendRow(TABLES.Fahrer.map(function(h){ return vals[h]===undefined?'':vals[h]; }));
+    }
+    return {ok:true};
+  },
+  exportCsv: function(args) {
+    authAdmin_(args.token);
+    const month = String(args.month||'');
+    if (!/^\d{4}-\d{2}$/.test(month)) throw new Error('Monat ungültig.');
+    const all = drivers_();
+    const lines = ['Fahrer;Wagen;Datum;Ereignis;Zeit'];
+    rows_('Schicht').sort(function(a,b){return Number(a.at)-Number(b.at);}).forEach(function(e){
+      const day = Utilities.formatDate(new Date(Number(e.at)), TZ, 'yyyy-MM-dd');
+      if (day.indexOf(month)!==0) return;
+      const d = all.filter(function(x){return Number(x.id)===Number(e.driverId);})[0];
+      const label = {start:'Start',pause:'Pause',resume:'Weiter',end:'Ende'}[e.type] || e.type;
+      lines.push([d?d.name:e.driverId, d?d.vehicle:'', day, label,
+        Utilities.formatDate(new Date(Number(e.at)), TZ, 'dd.MM.yyyy HH:mm:ss')].join(';'));
+    });
+    return {csv:'\uFEFF' + lines.join('\n'), filename:'arbeitszeiten-' + month + '.csv'};
+  }
+};
