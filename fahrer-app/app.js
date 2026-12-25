@@ -11,10 +11,10 @@ let busy = false, notice = '', error = '';
 
 async function api(action, args = {}) {
   if (!apiUrl) throw new Error('Backend-URL fehlt. Bitte zuerst Apps Script bereitstellen und URL eintragen.');
-  const res = await fetch(apiUrl, {method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'},
-    body:JSON.stringify({action, args})});
+  const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),20000);
+  let res; try{res=await fetch(apiUrl,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action,args}),signal:ctrl.signal});}catch(e){throw new Error('Verbindung zum Server nicht möglich. Internet prüfen und erneut versuchen.');}finally{clearTimeout(timer);}
   const data = await res.json().catch(() => null);
-  if (!data) throw new Error('Server-Antwort nicht lesbar.');
+  if (!data) throw new Error('Server ist noch nicht richtig bereitgestellt. Bitte Dispo informieren.');
   if (!data.ok) throw new Error(data.error || 'Serverfehler.');
   return data.result;
 }
@@ -69,7 +69,7 @@ async function act(fn, okMsg){
 }
 function renderSetupUrl(){
   $app.innerHTML = `<div class="wrap"><section class="card">
-    <img class="logo" src="icons/icon-192.png" alt="Taxi"><h1>Fahrer App · Taxi-Zentrum</h1>
+    <img class="logo" src="../icon-192.png" alt="Taxi"><h1>Fahrer App · Taxi-Zentrum</h1>
     <p>Die App ist bereit. Es fehlt nur die einmalige Verbindung zum Google-Apps-Script-Backend.</p>
     ${error?`<div class="error">${esc(error)}</div>`:''}
     <label class="label" for="apiUrl">Apps-Script Web-App-URL</label>
@@ -91,7 +91,7 @@ function renderLogin(){
   const chosen = drivers.find(d=>d.id===selectedDriver);
   const maxPin = needsSetup && !setupStep ? 8 : 6;
   $app.innerHTML = `<div class="wrap"><section class="card">
-    <img class="logo" src="icons/icon-192.png" alt="Taxi">
+    <img class="logo" src="../icon-192.png" alt="Taxi">
     <h1>${needsSetup?'Admin App einrichten':'Fahrer App'}</h1>
     <p class="muted">Taxi-Zentrum · Serhat Admin · Fahrer melden sich mit Name und PIN an.</p>
     ${error?`<div class="error">${esc(error)}</div>`:''}${notice?`<div class="ok">${esc(notice)}</div>`:''}
@@ -132,7 +132,7 @@ window.submitPin = async function(){
 };
 function render(){
   if(!apiUrl){ renderSetupUrl(); return; }
-  if(!boot){ $app.innerHTML='<div class="wrap"><section class="card">Lädt …</section></div>'; return; }
+  if(!boot){ $app.innerHTML=`<div class="wrap"><section class="card center"><img class="logo big" src="../icon-192.png" alt="Taxi"><h1>Fahrer App</h1><p class="muted">${error?esc(error):'Verbindung wird aufgebaut …'}</p>${error?'<button class="btn" onclick="loadAll()">Erneut versuchen</button>':'<div class="spinner"></div>'}</section></div>`; return; }
   if(!state){ renderLogin(); return; }
   const me=state.me, isAdmin=me.isAdmin===1, appName=isAdmin?'Admin App':'Fahrer App';
   document.title=appName+' · Taxi-Zentrum';
@@ -148,7 +148,7 @@ function render(){
   else if(tab==='dispo') body=dispoTab();
   else if(tab==='admin'&&isAdmin) body=adminTab();
   else if(tab==='profil') body=profileTab(appName);
-  $app.innerHTML=`<header class="top"><div class="topin"><img class="logo" src="icons/icon-192.png" alt="Taxi">
+  $app.innerHTML=`<header class="top"><div class="topin"><img class="logo" src="../icon-192.png" alt="Taxi">
     <div><h1>${esc(appName)}</h1><div class="sub">${esc(me.name)} · ${esc(me.vehicle||'Taxi-Zentrum')}</div></div>
     <div class="spacer"></div><button class="btn ghost small" onclick="logout()">Abmelden</button></div></header>
     <main class="wrap">${error?`<div class="error">${esc(error)}</div>`:''}${notice?`<div class="ok">${esc(notice)}</div>`:''}${body}</main>
@@ -157,6 +157,7 @@ function render(){
     </div></nav>`;
   syncLocation();
 }
+window.loadAll=loadAll;
 window.goTab=t=>{tab=t;error='';notice='';render();window.scrollTo(0,0);};
 window.logout=async()=>{ stopLocation(); try{await api('logout',{token});}catch(e){} token='';state=null;localStorage.removeItem('taxi-token');render();};
 function startTab(){
