@@ -11,7 +11,7 @@ let busy = false, notice = '', error = '', lastSync = 0, backendVersion = '', fo
 let legacyMode=false, legacyPin=sessionStorage.getItem('taxi-legacy-pin')||'', legacyName=localStorage.getItem('taxi-legacy-name')||'';
 const LEGACY_DRIVERS=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,gender:'m',color:COLORS[i%COLORS.length],avatar:'car',pin:'gesetzt'}));
 function legacyStore(k,v){const key='taxi-legacy-'+k;if(v===undefined){try{return JSON.parse(localStorage.getItem(key)||'null')}catch(e){return null}}localStorage.setItem(key,JSON.stringify(v));return v}
-function legacyState(){const me=LEGACY_DRIVERS.find(d=>d.name===legacyName)||LEGACY_DRIVERS[0];const local=legacyStore('state')||{};return {me,drivers:LEGACY_DRIVERS,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.5.0',apiVersion:2}}
+function legacyState(){const me=LEGACY_DRIVERS.find(d=>d.name===legacyName)||LEGACY_DRIVERS[0];const local=legacyStore('state')||{};return {me,drivers:LEGACY_DRIVERS,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.6.0',apiVersion:2}}
 function saveLegacy(mut){const st=legacyState();mut(st);legacyStore('state',{events:st.events,orders:st.orders,vacations:st.vacations,messages:st.messages,locations:st.locations});return st}
 
 function requestId(){
@@ -41,7 +41,7 @@ async function api(action, args = {}) {
   if(!data||typeof data.ok!=='boolean') throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.');
   if(data.api==='API2' && !('result' in data)){
     legacyMode=true; backendVersion=data.version||'1.2'; lastSync=Date.now();
-    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.5.0',apiVersion:2};
+    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.6.0',apiVersion:2};
     if(action==='login'){
       const d=LEGACY_DRIVERS.find(x=>x.id===Number(args.driverId));
       const r=await legacyFetch({action:'login',name:d?d.name:'',pin:args.pin});
@@ -239,10 +239,11 @@ function renderNow(){
   const meta=document.querySelector('meta[name="apple-mobile-web-app-title"]'); if(meta) meta.content=appName;
   const unread=isAdmin?state.messages.filter(m=>m.direction==='an_dispo'&&!m.readByAdmin).length
     :state.messages.filter(m=>m.direction==='von_dispo'&&!m.readByDriver).length;
-  const tabs=[['start','Start'],['auftraege','Aufträge'],['kalender','Kalender'],['dispo','Dispo'],['admin','Admin'],['profil','Profil']]
+  const tabs=[['start','Start'],['karte','Karte'],['auftraege','Aufträge'],['kalender','Kalender'],['dispo','Dispo'],['admin','Admin'],['profil','Profil']]
     .filter(t=>t[0]!=='admin'||isAdmin);
   let body='';
   if(tab==='start') body=startTab();
+  else if(tab==='karte') body=mapTab();
   else if(tab==='auftraege') body=ordersTab();
   else if(tab==='kalender') body=calendarTab();
   else if(tab==='dispo') body=dispoTab();
@@ -284,7 +285,7 @@ function startTab(){
       <button onclick="goTab('auftraege')"><span>🚕</span><b>Aufträge</b><small>${next.length} offen</small></button>
       <button onclick="goTab('kalender')"><span>🗓️</span><b>Kalender</b><small>Urlaub & Ferien</small></button>
       <button onclick="goTab('dispo')"><span>💬</span><b>Dispo</b><small>Chat & Scan</small></button>
-      <button onclick="goTab('${state.me.isAdmin?'admin':'profil'}')"><span>${state.me.isAdmin?'📍':'👤'}</span><b>${state.me.isAdmin?'Live & Admin':'Profil'}</b><small>${state.me.isAdmin?'Fahrer im Dienst':'Farbe & Update'}</small></button>
+      <button onclick="goTab('karte')"><span>🗺️</span><b>Live-Karte</b><small>Fahrer · Verkehr · Navigation</small></button>
     </section>
     <section class="card"><h2>Heute gestempelt</h2>${todayEvents.length?todayEvents.map(e=>`<div class="row between"><span>${esc(labels[e.type])}</span><b>${fmtTime(e.at)} Uhr</b></div>`).join(''):'<p class="muted">Noch nichts gestempelt.</p>'}</section>
     <section class="card"><div class="row between"><h2>Nächste Aufträge</h2><button class="btn ghost small" onclick="goTab('auftraege')">Alle</button></div>
@@ -306,7 +307,7 @@ function orderCard(o){
   ${o.status==='angekommen'?`<button class="btn dark small" onclick="orderStatus(${o.id},'aufgenommen')">Kunde aufgenommen</button>`:''}
   ${o.status==='aufgenommen'?`<button class="btn dark small" onclick="orderStatus(${o.id},'erledigt')">Erledigt</button>`:''}
   ${['offen','angenommen','unterwegs','angekommen'].includes(o.status)?`<button class="btn ghost small" onclick="orderStatus(${o.id},'abgesagt')">Absagen</button>`:''}
-  ${state.me.isAdmin?`<button class="btn ghost small" onclick="orderStatus(${o.id},'loeschen')">Löschen</button>`:''}
+  ${o.toPlace?`<a class="btn dark small" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(o.toPlace)}&travelmode=driving">🧭 Google Navigation</a>`:''}${o.fromPlace?`<a class="btn ghost small" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(o.fromPlace)}&travelmode=driving">Abholung</a>`:''}${state.me.isAdmin?`<button class="btn ghost small" onclick="orderStatus(${o.id},'loeschen')">Löschen</button>`:''}
   </div></article>`;
 }
 window.orderStatus=(id,status)=>act(()=>api('orderStatus',{token,id,status}),'Auftrag aktualisiert.');
@@ -417,6 +418,56 @@ window.sendMessage=function(){
   pendingImage=null; clearDrafts(['msgText']);
   act(()=>api('messageSend',{token,driverId,text,image,scan}),(image?'Bild':'Nachricht')+' gesendet.');
 };
+
+let mapHandle=null,map3d=false,mapFollow=true,mapSelected=null,mapZoom=14;
+function freshLocations(){const now=Date.now();return state.locations.filter(l=>now-l.updatedAt<5*60*1000&&isFinite(l.lat)&&isFinite(l.lng));}
+function speedKmh(l){return l&&l.speed!=null&&isFinite(l.speed)?Math.max(0,Math.round(l.speed*3.6)):null;}
+function trafficLabel(l){const v=speedKmh(l);if(v===null)return 'Verkehr unbekannt';if(v<8)return 'Stau / steht';if(v<25)return 'Zähflüssig';return 'Fließt';}
+function mapTab(){
+  const fresh=freshLocations();
+  const rows=state.drivers.filter(d=>d.active).map(d=>{
+    const l=fresh.find(x=>x.driverId===d.id),st=statusOf(state.events,d.id),v=speedKmh(l);
+    return `<button class="map-driver ${mapSelected===d.id?'sel':''}" onclick="focusDriver(${d.id})"><span class="taxi-car" style="background:${esc(d.color||'#f2b705')}">🚕</span><span class="map-driver-main"><b>${esc(d.name)}</b><small>${esc(d.vehicle||'')} · ${esc(st.label)}</small><small>${l?trafficLabel(l)+(v!==null?' · '+v+' km/h':'')+' · vor '+Math.max(0,Math.round((Date.now()-l.updatedAt)/1000))+' Sek.':'Kein Live-Standort'}</small></span><b class="map-speed">${v!==null?v+'<small> km/h</small>':'–'}</b></button>
+    ${l?`<div class="map-actions"><a target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}&travelmode=driving">🧭 Google Navigation</a><a target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=map&center=${l.lat},${l.lng}&zoom=16&basemap=roadmap&layer=traffic">🚦 Verkehr/Stau</a></div>`:''}`;
+  }).join('');
+  setTimeout(initLiveMap,0);
+  return `<div class="map-dashboard"><section class="map-stage">
+    <div class="map-toolbar"><div><h2>Live-Karte</h2><small>${fresh.length} Taxi live · Straßennamen · Tagesverkehr</small></div><span class="spacer"></span>
+    <button class="map-tool ${map3d?'on':''}" onclick="toggleMap3d()">${map3d?'2D':'3D'}</button>
+    <button class="map-tool" onclick="mapZoomBy(-1)" aria-label="Verkleinern">−</button>
+    <button class="map-tool" onclick="mapZoomBy(1)" aria-label="Vergrößern">+</button>
+    <button class="map-tool ${mapFollow?'on':''}" onclick="mapFollow=!mapFollow;render()">Folgen</button>
+    <a class="map-tool" target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=map&center=${fresh[0]?fresh[0].lat+','+fresh[0].lng:'50.627,7.022'}&zoom=13&basemap=roadmap&layer=traffic">🚦 Verkehr</a></div>
+    <div class="map-viewport ${map3d?'is-3d':''}"><div id="liveMap"></div><div id="mapFallback" class="map-fallback" hidden>Karte lädt … Fahrerliste bleibt verfügbar.</div></div>
+    <div class="traffic-legend"><span><i class="dot red"></i>Stau &lt;8 km/h</span><span><i class="dot yellow"></i>Zäh &lt;25</span><span><i class="dot green"></i>Fließt</span><span>Live nur in Schicht</span></div>
+  </section><aside class="map-list"><h3>Fahrerliste</h3>${rows}</aside></div>`;
+}
+async function loadMapAssets(){
+  if(window.MapHelpers&&window.HatchMaps)return;
+  if(!document.querySelector('link[data-hatch-maps]')){const l=document.createElement('link');l.rel='stylesheet';l.href='assets/hatch-maps.css';l.dataset.hatchMaps='1';document.head.appendChild(l);}
+  for(const src of ['assets/hatch-maps.js','assets/map_helpers.js']){
+    if(document.querySelector(`script[src="${src}"]`))continue;
+    await new Promise((resolve,reject)=>{const s=document.createElement('script');s.src=src;s.onload=resolve;s.onerror=reject;document.head.appendChild(s);});
+  }
+}
+async function initLiveMap(){
+  const el=document.getElementById('liveMap');if(!el)return;
+  const fresh=freshLocations();
+  const places=fresh.map(l=>{const d=state.drivers.find(x=>x.id===l.driverId)||{};return{label:(d.name||'Fahrer')+' · '+(speedKmh(l)??'–')+' km/h',lat:Number(l.lat),lng:Number(l.lng),driverId:l.driverId};});
+  try{
+    await loadMapAssets();
+    if(mapHandle&&mapHandle.destroy)mapHandle.destroy();
+    const center=places.find(p=>p.driverId===mapSelected)||places[0]||{lat:50.627,lng:7.022};
+    mapHandle=MapHelpers.mountMap(el,{places,center:{lat:center.lat,lng:center.lng},zoom:mapZoom,baseStyle:'light',
+      marker:(place,index,selected)=>`<div class="taxi-marker ${selected?'sel':''}">🚕<span>${esc((state.drivers.find(d=>d.id===place.driverId)||{}).name||'')}</span></div>`,
+      onSelectPlace:i=>{mapSelected=i===null?null:places[i].driverId;render();}
+    },()=>{const f=document.getElementById('mapFallback');if(f){f.hidden=false;f.textContent='Karte auf diesem Gerät nicht verfügbar. Fahrerliste und Google Navigation funktionieren.';}});
+  }catch(e){const f=document.getElementById('mapFallback');if(f){f.hidden=false;f.textContent='Karte konnte nicht geladen werden. Internet prüfen.';}}
+}
+window.focusDriver=id=>{mapSelected=id;mapFollow=true;render();};
+window.toggleMap3d=()=>{map3d=!map3d;render();};
+window.mapZoomBy=d=>{mapZoom=Math.max(10,Math.min(18,mapZoom+d));render();};
+
 function adminTab(){
   const now=Date.now(), month=dayKey(now).slice(0,7);
   const monthStart=new Date(month+'-01T00:00:00').getTime();
