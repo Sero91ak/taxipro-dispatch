@@ -50,6 +50,20 @@ function setup() {
   }
   // Migration: alte Legacy-Blätter mit fremdem Schema nicht vermischen.
   // Sie bleiben als *_legacy_backup erhalten, neue Tabellen werden sauber angelegt.
+  // Ausnahme Fahrer: bereits im neuen Schema angehängte Spalten (id/name/pinHash)
+  // werden exakt übernommen, damit gesetzte Admin-/Fahrer-PINs beim Deploy erhalten bleiben.
+  const preservedDrivers = [];
+  const oldDrivers = ss.getSheetByName('Fahrer');
+  if (oldDrivers && oldDrivers.getLastRow() > 1) {
+    const head = oldDrivers.getRange(1,1,1,Math.max(oldDrivers.getLastColumn(),1)).getValues()[0].map(function(h){ return String(h||'').trim(); });
+    if (head.indexOf('id') >= 0 && head.indexOf('name') >= 0 && head.indexOf('pinHash') >= 0) {
+      oldDrivers.getRange(2,1,oldDrivers.getLastRow()-1,head.length).getValues().forEach(function(row){
+        const obj = {};
+        TABLES.Fahrer.forEach(function(h){ const i = head.indexOf(h); if (i >= 0) obj[h] = row[i]; });
+        if (Number(obj.id) >= 1 && Number(obj.id) <= 11 && String(obj.name || '').trim()) preservedDrivers.push(obj);
+      });
+    }
+  }
   Object.keys(TABLES).forEach(function(name){
     const old = ss.getSheetByName(name);
     if (old && old.getLastRow() > 0) {
@@ -76,12 +90,29 @@ function setup() {
       appendRowObj_('Fahrer', obj);
     }
   });
+  if (preservedDrivers.length) {
+    const currentDrivers = drivers_();
+    preservedDrivers.forEach(function(p){
+      const d = currentDrivers.filter(function(x){ return Number(x.id) === Number(p.id); })[0];
+      if (!d) return;
+      const patch = {};
+      ['vehicle','gender','color','avatar','pinHash','active','sort','vehicleNumber','blitzer'].forEach(function(h){
+        if (p[h] !== undefined && p[h] !== '') patch[h] = p[h];
+      });
+      if (Object.keys(patch).length) updateRow_('Fahrer', d._row, patch);
+    });
+    Logger.log('Fahrer-PINs/Profile aus vorhandenem Schema erhalten: ' + preservedDrivers.filter(function(p){ return !!p.pinHash; }).length + ' PIN(s).');
+  }
   // Admin ist exakt nur Serhat (id 1); alle Fahrer eigene PIN, keine Standard-PIN.
   drivers_().forEach(function(d){
     if (Number(d.id) === 1) updateRow_('Fahrer', d._row, {name:'Serhat', isAdmin:1, active:1});
     else if (Number(d.isAdmin) === 1) updateRow_('Fahrer', d._row, {isAdmin:0});
   });
-  if (!props.getProperty('SETUP_CODE_HASH')) {
+  const adminNow = drivers_().filter(isSerhat_)[0];
+  if (adminNow && pinHashKnown_(adminNow.pinHash)) {
+    props.deleteProperty('SETUP_CODE_HASH');
+    Logger.log('Admin-PIN ist bereits gesetzt; kein Einrichtungscode nötig.');
+  } else if (!props.getProperty('SETUP_CODE_HASH')) {
     const code = String(Math.floor(10000000 + Math.random()*90000000));
     props.setProperty('SETUP_CODE_HASH', hash_('taxi-setup:' + code));
     Logger.log('EINRICHTUNGSCODE (nur Serhat, einmalig): ' + code);
