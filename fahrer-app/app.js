@@ -12,7 +12,7 @@ let legacyMode=false, legacyPin=sessionStorage.getItem('taxi-legacy-pin')||'', l
 const LEGACY_DRIVERS=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,gender:'m',color:COLORS[i%COLORS.length],avatar:'car',pin:'gesetzt'}));
 function legacyStore(k,v){const key='taxi-legacy-'+k;if(v===undefined){try{return JSON.parse(localStorage.getItem(key)||'null')}catch(e){return null}}localStorage.setItem(key,JSON.stringify(v));return v}
 function legacyDrivers(){const ov=legacyStore('drivers')||{};return LEGACY_DRIVERS.map(d=>({...d,...(ov[d.id]||{})}))}
-function legacyState(){const drivers=legacyDrivers();const me=drivers.find(d=>d.name===legacyName)||drivers[0];const local=legacyStore('state')||{};return {me,drivers,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.8.0',apiVersion:2}}
+function legacyState(){const drivers=legacyDrivers();const me=drivers.find(d=>d.name===legacyName)||drivers[0];const local=legacyStore('state')||{};return {me,drivers,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'1.9.0',apiVersion:2}}
 function saveLegacy(mut){const st=legacyState();mut(st);legacyStore('state',{events:st.events,orders:st.orders,vacations:st.vacations,messages:st.messages,locations:st.locations});return st}
 
 function requestId(){
@@ -42,7 +42,7 @@ async function api(action, args = {}) {
   if(!data||typeof data.ok!=='boolean') throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.');
   if(data.api==='API2' && !('result' in data)){
     legacyMode=true; backendVersion=data.version||'1.2'; lastSync=Date.now();
-    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.8.0',apiVersion:2};
+    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'1.9.0',apiVersion:2};
     if(action==='login'){
       const d=LEGACY_DRIVERS.find(x=>x.id===Number(args.driverId));
       const r=await legacyFetch({action:'login',name:d?d.name:'',pin:args.pin});
@@ -583,7 +583,7 @@ function adminTab(){
   const now=Date.now(), month=dayKey(now).slice(0,7);
   const monthStart=new Date(month+'-01T00:00:00').getTime();
   const fresh=state.locations.filter(l=>now-l.updatedAt<5*60*1000);
-  return `<h2>Admin · Übersicht</h2>
+  return `<h2>Admin · Übersicht</h2><section class="card"><h3>📊 Großes Dispo Dashboard</h3><p class="muted">PC & iPad: Live-Karte, Fahrer, Aufträge, Kalender und AI-Kommunikation.</p><a class="btn dark" href="dispo/">Dispo Dashboard öffnen</a></section>
   <section class="card"><h3>Live-Standorte im Dienst</h3>
   ${fresh.length?fresh.map(l=>{const d=state.drivers.find(x=>x.id===l.driverId);return `<div class="row between" style="padding:8px 0">
     <span>${avatar(d||{name:'?',color:'#111'})} <b>${esc(d?d.name:'Fahrer')}</b><br><small class="muted">vor ${Math.max(0,Math.round((now-l.updatedAt)/1000))} Sek. · Genauigkeit ${Math.round(l.accuracy)} m${l.speed!=null?' · '+Math.round(l.speed*3.6)+' km/h':''}</small></span>
