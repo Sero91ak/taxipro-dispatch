@@ -6,7 +6,7 @@
  * Der Einrichtungscode steht nur im Ausführungsprotokoll und in Script Properties.
  */
 const TZ = 'Europe/Berlin';
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '2.0.0';
 const API_VERSION = 2;
 const SEED = [
   [1,'Serhat','Dispo / Admin','m','#111111','crown','',1,1,0],
@@ -30,7 +30,11 @@ const TABLES = {
   Nachrichten:['id','driverId','direction','text','imageFileId','readByAdmin','readByDriver','createdAt','kind','senderId'],
   Standorte:['driverId','lat','lng','accuracy','speed','heading','updatedAt'],
   LoginVersuche:['driverId','fails','lockedUntil'],
-  Anfragen:['requestId','action','actorHash','resultJson','createdAt']
+  Anfragen:['requestId','action','actorHash','resultJson','createdAt'],
+  Kunden:['id','name','address','phone','type','area','note','updatedAt'],
+  Abrechnung:['id','customer','area','month','amount','status','note','updatedAt'],
+  Unterschriften:['id','customer','month','status','link','note','updatedAt'],
+  DMRZ:['id','invoice','original','amount','status','note','updatedAt']
 };
 
 function setup() {
@@ -309,7 +313,7 @@ function imageData_(fileId) {
 const ACTIONS = {
   health: function() {
     return {ok:true, version:APP_VERSION, apiVersion:API_VERSION, serverTime:Date.now(),
-      capabilities:['bootstrap','login','shift','orders','calendar','chat','scan','live-location']};
+      capabilities:['bootstrap','login','shift','orders','calendar','chat','scan','live-location','dispo-overview','customers','billing','signatures','dmrz','sheets','drive']};
   },
   bootstrap: function() {
     const all = drivers_().filter(function(d){ return Number(d.active) === 1; });
@@ -529,6 +533,26 @@ const ACTIONS = {
     }
     return {ok:true};
   },
+
+  dispoOverview: function(args) {
+    authAdmin_(args.token);
+    var calOk=false, calName='';
+    try { var cal=CalendarApp.getCalendarById('info@meckenheim-taxi.de'); if(cal){calOk=true;calName=cal.getName();} } catch(e) {}
+    var sheetUrl=''; try { sheetUrl=ss_().getUrl(); } catch(e) {}
+    var driveOk=false; try { driveOk=!!PropertiesService.getScriptProperties().getProperty('IMAGE_FOLDER_ID'); } catch(e) {}
+    var clean=function(name){ return rows_(name).map(function(r){ var o={}; Object.keys(r).forEach(function(k){ if(k!=='_row') o[k]=r[k]; }); return o; }); };
+    return {ok:true, version:APP_VERSION,
+      connections:{calendar:{ok:calOk,name:calName||'info@meckenheim-taxi.de'},sheets:{ok:!!sheetUrl,url:sheetUrl},drive:{ok:driveOk}},
+      customers:clean('Kunden'), billing:clean('Abrechnung'), signatures:clean('Unterschriften'), dmrz:clean('DMRZ')};
+  },
+  customerSave: function(args) { authAdmin_(args.token); if(!String(args.name||'').trim()) throw new Error('Name fehlt.');
+    append_('Kunden',{name:String(args.name).slice(0,100),address:String(args.address||'').slice(0,200),phone:String(args.phone||'').slice(0,40),type:String(args.type||'').slice(0,40),area:String(args.area||'').slice(0,80),note:String(args.note||'').slice(0,300),updatedAt:Date.now()}); return {ok:true}; },
+  billingSave: function(args) { authAdmin_(args.token); if(!String(args.customer||'').trim()) throw new Error('Kunde fehlt.');
+    append_('Abrechnung',{customer:String(args.customer).slice(0,100),area:String(args.area||'').slice(0,80),month:String(args.month||'').slice(0,20),amount:String(args.amount||'').slice(0,30),status:String(args.status||'offen').slice(0,40),note:String(args.note||'').slice(0,300),updatedAt:Date.now()}); return {ok:true}; },
+  signatureSave: function(args) { authAdmin_(args.token); if(!String(args.customer||'').trim()) throw new Error('Kunde fehlt.');
+    append_('Unterschriften',{customer:String(args.customer).slice(0,100),month:String(args.month||'').slice(0,20),status:String(args.status||'offen').slice(0,40),link:String(args.link||'').slice(0,500),note:String(args.note||'').slice(0,300),updatedAt:Date.now()}); return {ok:true}; },
+  dmrzSave: function(args) { authAdmin_(args.token); if(!String(args.invoice||'').trim()) throw new Error('Rechnung fehlt.');
+    append_('DMRZ',{invoice:String(args.invoice).slice(0,60),original:String(args.original||'').slice(0,60),amount:String(args.amount||'').slice(0,30),status:String(args.status||'offen').slice(0,60),note:String(args.note||'').slice(0,400),updatedAt:Date.now()}); return {ok:true}; },
   exportCsv: function(args) {
     const me = auth_(args.token);
     const month = String(args.month||'');

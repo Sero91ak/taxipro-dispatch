@@ -2,6 +2,7 @@
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const API=(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.API_URL)||'';
 const ROSTER=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,color:['#f2b705','#2563eb','#db2777','#7c3aed','#059669','#0891b2','#ea580c','#65a30d','#111827','#b42318','#0f766e'][i]}));
+let overview=null, query='', chatTarget='gruppe';
 let pin=sessionStorage.getItem('dispo-pin')||'', token=sessionStorage.getItem('dispo-token')||'', mode='', view='dashboard', data=null, raw=null, error='', notice='', lastSync=0, mapHandle=null, traffic=[], calOffset=0, aiLog=[{from:'ai',text:'Bereit. Beispiel: „Auftrag Ilker 14:30 Meckenheim nach Bonn Dialyse“ oder „Wer ist im Dienst?“'}];
 async function post(payload){const r=await fetch(API,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload),cache:'no-store',redirect:'follow'});const t=await r.text();try{return JSON.parse(t)}catch(e){throw new Error('Backend-Antwort nicht lesbar.')}}
 function arr(x){return Array.isArray(x)?x:[]}
@@ -25,8 +26,8 @@ async function load(){
  if(!pin)return renderLogin();
  try{
   if(!mode)await login(pin);
-  if(mode==='full'){const r=await post({action:'state',args:{token}});if(!r.ok||!r.result)throw new Error(r.error||'State fehlt');data=r.result;data.vehicles=data.vehicles||[];data.blitzer=data.blitzer||[]}
-  else{let r=await post({action:'live',name:'Admin',pin});if(!r.ok)r=await post({action:'live',name:'Serhat',pin});raw=r;data=normLegacy(r)}
+  if(mode==='full'){const r=await post({action:'state',args:{token}});if(!r.ok||!r.result)throw new Error(r.error||'State fehlt');data=r.result;data.vehicles=data.vehicles||[];data.blitzer=data.blitzer||[];try{const ov=await post({action:'dispoOverview',args:{token}});overview=(ov&&ov.result&&ov.result.ok)?ov.result:null}catch(e){overview=null}}
+  else{let r=await post({action:'live',name:'Admin',pin});if(!r.ok)r=await post({action:'live',name:'Serhat',pin});raw=r;data=normLegacy(r);overview=null}
   lastSync=Date.now();error='';render();loadTraffic();
  }catch(e){error=e.message;pin='';sessionStorage.removeItem('dispo-pin');renderLogin()}
 }
@@ -70,6 +71,11 @@ window.aiSend=async e=>{e.preventDefault();const text=$('aiText').value.trim();i
  if(low.includes('wer ist im dienst')||low.includes('wer arbeitet')){const w=data.drivers.filter(d=>status(d.id)[0]==='work').map(d=>d.name);aiLog.push({from:'ai',text:w.length?'Im Dienst: '+w.join(', '):'Gerade ist kein Fahrer als im Dienst gemeldet.'});render();return false}
  if(low.startsWith('gruppe:')){await sendChat(text.slice(7).trim(),true);aiLog.push({from:'ai',text:'Gruppennachricht gesendet.'});return false}
  if(low.startsWith('auftrag')){const d=data.drivers.find(x=>!x.isAdmin&&low.includes(x.name.toLowerCase().split(' ')[0]));const time=(text.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/)||[])[0];const route=text.split(/\bnach\b/i);await sendOrder({driverId:d?d.id:null,pickupAt:time?new Date().toISOString().slice(0,10)+'T'+time:null,title:text.replace(/^auftrag\s*/i,''),fromPlace:'',toPlace:route[1]?route[1].trim():'',details:'Per AI Dispo-Assistent'});aiLog.push({from:'ai',text:'Auftrag angelegt'+(d?' für '+d.name:' (offen)')+(time?' um '+time:'')+'.'});return false}
+ if(low.includes('offene')||low.includes('aufträge')||low.includes('auftraege')){const o=data.orders.filter(x=>!['erledigt','gelöscht','abgesagt'].includes(String(x.status).toLowerCase()));aiLog.push({from:'ai',text:o.length?o.length+' offene Aufträge: '+o.slice(0,5).map(x=>x.title).join(' · '):'Keine offenen Aufträge.'});render();return false}
+ if(low.includes('verkehr')||low.includes('stau')){aiLog.push({from:'ai',text:traffic.length?traffic.length+' Verkehrsmeldungen. Erste: '+traffic.slice(0,3).map(x=>x.road+' '+x.title).join(' · '):'Gerade keine Verkehrsmeldung geladen.'});view='karte';render();return false}
+ if(low.includes('kunde')){view='kunden';aiLog.push({from:'ai',text:customersList().length+' Kunden gefunden. Bereich Kunden geöffnet.'});render();return false}
+ if(low.includes('abrechnung')||low.includes('unterschrift')||low.includes('dmrz')||low.includes('verbindung')){view=low.includes('dmrz')?'dmrz':low.includes('unterschrift')?'unterschriften':low.includes('verbindung')?'verbindungen':'abrechnung';aiLog.push({from:'ai',text:'Bereich geöffnet.'});render();return false}
+ if(low.includes('status')||low.includes('übersicht')||low.includes('uebersicht')){const w=data.drivers.filter(d=>status(d.id)[0]==='work').length;aiLog.push({from:'ai',text:w+' im Dienst, '+data.locations.length+' live, '+data.orders.length+' Aufträge, '+traffic.length+' Verkehrsmeldungen, '+data.messages.length+' Nachrichten.'});render();return false}
  aiLog.push({from:'ai',text:'Verstanden. Für einen Auftrag bitte mit „Auftrag …“ beginnen, für Gruppe mit „Gruppe: …“.'});render();return false};
 async function sendChat(text,group){try{if(mode==='full'){const r=await post({action:'messageSend',args:{token,group,text,requestId:'req_'+Date.now()}});if(!r.ok)throw new Error(r.error)}else{const r=await post({action:'chat',name:'Admin',pin,text,gruppe:group?'Alle':'Zentrale'});if(r&&r.ok===false)throw new Error(r.error)}notice='✅ Nachricht gesendet.';await load()}catch(e){notice='⚠️ '+e.message;render()}}
 window.voice=()=>{const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR){notice='🎙 Sprache auf diesem Gerät nicht verfügbar. Bitte tippen.';render();return}const r=new SR();r.lang='de-DE';r.onresult=e=>{$('aiText').value=e.results[0][0].transcript};r.start()};
@@ -81,19 +87,93 @@ function initMap(){const el=$('map');if(!el||!window.MapHelpers)return;const pla
  try{if(mapHandle&&mapHandle.destroy)mapHandle.destroy();mapHandle=MapHelpers.mountMap(el,{places,center:places[0]||{lat:50.627,lng:7.022},zoom:11,baseStyle:'light',overlays:[{id:'traffic',data:lines,layers:[{id:'tl',type:'line',source:'traffic',paint:{'line-color':color,'line-width':5,'line-opacity':.9}}]},{id:'tp',data:points,layers:[{id:'tpt',type:'circle',source:'tp',paint:{'circle-color':color,'circle-radius':6,'circle-stroke-color':'#fff','circle-stroke-width':2}}]}],marker:p=>`<div style="background:#f2b705;border:2px solid #111827;border-radius:999px;padding:4px 8px;font-weight:800">🚕 ${esc(p.label)}</div>`,tooltip:f=>f.properties.title||'Verkehr'},()=>{el.innerHTML='<p style="padding:20px">Karte lädt nicht. Fahrerliste und Meldungen bleiben verfügbar.</p>'})}catch(e){el.innerHTML='<p style="padding:20px">Karte nicht verfügbar.</p>'}}
 function mapPanel(){return`<section class="panel"><h2>🗺 Live-Karte · Fahrer · Verkehr · Stau · Baustellen</h2><div id="map"></div><p class="map-note">🔴 Stau/Warnung · 🟠 Baustelle · ⚫ Sperrung · 🚕 Fahrer nur während Schicht. Quelle: Autobahn GmbH des Bundes.</p>
 ${traffic.slice(0,8).map(x=>`<div class="row"><span>${x.svc==='warning'?'🔴':x.svc==='roadworks'?'🚧':'⛔'}</span><span class="grow"><b>${esc(x.road)}</b> ${esc(x.title||'')}</span></div>`).join('')||'<p class="muted">Verkehr wird geladen …</p>'}</section>`}
+
+const TAXIPRO='../../index.html?mode=dispatch';
+function tpLink(view,label){return `<a class="btn" target="_blank" rel="noopener" href="${TAXIPRO}#view=${view}">${label} ↗</a>`}
+function customersList(){const fromOv=arr(overview&&overview.customers).map(c=>({name:c.name,detail:[c.type,c.area,c.address,c.phone].filter(Boolean).join(' · ')}));
+ const seen=new Set(fromOv.map(c=>String(c.name).toLowerCase()));const fromOrders=[];
+ data.orders.forEach(o=>{const n=String(o.title||'').trim();if(n&&!seen.has(n.toLowerCase())){seen.add(n.toLowerCase());fromOrders.push({name:n,detail:[o.fromPlace,o.toPlace].filter(Boolean).join(' → ')})}});
+ return [...fromOv,...fromOrders].filter(c=>!query||(c.name+' '+c.detail).toLowerCase().includes(query.toLowerCase()))}
+function searchBar(ph){return `<form class="form" onsubmit="return false"><label class="full">🔎 Suche<input value="${esc(query)}" placeholder="${ph}" oninput="query=this.value;render();const i=document.querySelector('.form input');i.focus();i.setSelectionRange(i.value.length,i.value.length)"></label></form>`}
+function customersPanel(){const list=customersList();return `<section class="panel"><div class="row"><h2 class="grow">👥 Kunden (${list.length})</h2>${tpLink('customers','TaxiPro Kunden')}</div>${searchBar('Name, Adresse, Bereich …')}
+ ${list.slice(0,80).map(c=>`<div class="row"><span class="avatar">👤</span><span class="grow"><b>${esc(c.name)}</b><br><span class="muted small">${esc(c.detail||'')}</span></span><button class="btn" onclick="go('auftraege')">Auftrag</button></div>`).join('')||'<p class="muted">Keine Kunden im Backend. In TaxiPro Kunden pflegen oder unten anlegen (nach Backend-Update 2.0).</p>'}</section>
+ <section class="panel"><h2>➕ Kunde anlegen</h2><form class="form" onsubmit="return saveRecord(event,'customerSave',{name:cName.value,address:cAddr.value,phone:cPhone.value,type:cType.value,area:cArea.value})">
+ <label>Name<input id="cName" required></label><label>Telefon<input id="cPhone"></label><label class="full">Adresse<input id="cAddr"></label>
+ <label>Art<select id="cType"><option>KTS</option><option>RE</option><option>Bar</option><option>Privat</option></select></label><label>Bereich / Ziel<input id="cArea"></label>
+ <button class="btn yellow full">Kunde speichern</button></form></section>`}
+function billingPanel(){const rows=arr(overview&&overview.billing);const done=data.orders.filter(o=>String(o.status).toLowerCase()==='erledigt').length;
+ const open=data.orders.filter(o=>!['erledigt','gelöscht','abgesagt'].includes(String(o.status).toLowerCase())).length;
+ return `<section class="kpis"><div class="kpi"><b>${open}</b><span>🚕 Offen</span></div><div class="kpi"><b>${done}</b><span>✅ Erledigt</span></div><div class="kpi"><b>${rows.length}</b><span>🧾 Abrechnungen</span></div></section>
+ <section class="panel"><div class="row"><h2 class="grow">🧾 Abrechnung KTS / RE</h2>${tpLink('kts-module','Krankenfahrten')}${tpLink('re-module','Rechnungsfahrten')}${tpLink('monthly-list','Monatslisten')}</div>
+ <p class="muted">Regel: Kunde + Bereich + Verordnung/Genehmigung + Ziel. Nur Dauerfahrten in Kundentabellen, RE-Preise immer eintragen, nichts doppelt abrechnen.</p>
+ ${rows.map(r=>`<div class="row"><span class="grow"><b>${esc(r.customer)}</b> · ${esc(r.area||'')} · ${esc(r.month||'')}<br><span class="muted small">${esc(r.note||'')}</span></span><b>${esc(r.amount||'')}</b><span class="pill open">${esc(r.status||'offen')}</span></div>`).join('')||'<p class="muted">Noch keine Abrechnungszeilen im neuen Backend. Monatslisten/KTS/RE in TaxiPro öffnen.</p>'}</section>
+ <section class="panel"><h2>➕ Abrechnung eintragen</h2><form class="form" onsubmit="return saveRecord(event,'billingSave',{customer:bCust.value,area:bArea.value,month:bMonth.value,amount:bAmount.value,status:bStatus.value,note:bNote.value})">
+ <label>Kunde<input id="bCust" required></label><label>Bereich<input id="bArea"></label><label>Monat<input id="bMonth" placeholder="2026-12"></label><label>Betrag<input id="bAmount" placeholder="0,00 €"></label>
+ <label>Status<select id="bStatus"><option>offen</option><option>eingereicht</option><option>bezahlt</option><option>PRÜFEN</option></select></label><label>Notiz<input id="bNote"></label>
+ <button class="btn yellow full">Speichern</button></form></section>`}
+function signaturesPanel(){const rows=arr(overview&&overview.signatures);return `<section class="panel"><div class="row"><h2 class="grow">✍️ Monatszettel & Unterschriften</h2>${tpLink('signatures','TaxiPro Unterschriften')}${tpLink('monthly-list','Monatslisten')}</div>
+ <p class="muted">Ein Server für alle Kunden, privater Link je Zettel, Meldung nur an info@meckenheim-taxi.de mit PDF. Nur gefahrene Fahrten, Schwarz-Weiß-Druck.</p>
+ ${rows.map(r=>`<div class="row"><span class="grow"><b>${esc(r.customer)}</b> · ${esc(r.month||'')}<br><span class="muted small">${esc(r.note||'')}</span></span><span class="pill open">${esc(r.status||'offen')}</span>${r.link?`<a class="btn" target="_blank" rel="noopener" href="${esc(r.link)}">Link ↗</a>`:''}</div>`).join('')||'<p class="muted">Noch keine Unterschriftenzeilen im neuen Backend.</p>'}</section>
+ <section class="panel"><h2>➕ Unterschrift verfolgen</h2><form class="form" onsubmit="return saveRecord(event,'signatureSave',{customer:sCust.value,month:sMonth.value,status:sStatus.value,link:sLink.value,note:sNote.value})">
+ <label>Kunde<input id="sCust" required></label><label>Monat<input id="sMonth" placeholder="2026-12"></label>
+ <label>Status<select id="sStatus"><option>offen</option><option>gesendet</option><option>unterschrieben</option><option>PRÜFEN</option></select></label><label>Link<input id="sLink"></label>
+ <label class="full">Notiz<input id="sNote"></label><button class="btn yellow full">Speichern</button></form></section>`}
+function dmrzPanel(){const rows=arr(overview&&overview.dmrz);return `<section class="panel"><h2>🏥 DMRZ / DAVASO Korrekturen</h2>
+ <p class="muted">Originalrechnung bleibt Anker. Kürzung/Korrektur/Nachreichung klar mit Bezug, kein Betrag doppelt, Zahlung nur mit echtem Kontoauszugsdatum.</p>
+ ${rows.map(r=>`<div class="row"><span class="grow"><b>${esc(r.invoice)}</b>${r.original?' · Original '+esc(r.original):''}<br><span class="muted small">${esc(r.note||'')}</span></span><b>${esc(r.amount||'')}</b><span class="pill open">${esc(r.status||'offen')}</span></div>`).join('')||'<p class="muted">Noch keine DMRZ-Zeilen im neuen Backend. Bekannte offene Korrekturen stehen in den Taxi-Unterlagen, nicht geraten eintragen.</p>'}</section>
+ <section class="panel"><h2>➕ DMRZ-Vorgang eintragen</h2><form class="form" onsubmit="return saveRecord(event,'dmrzSave',{invoice:dInv.value,original:dOrig.value,amount:dAmount.value,status:dStatus.value,note:dNote.value})">
+ <label>Rechnung / Korrektur<input id="dInv" required></label><label>Originalrechnung<input id="dOrig"></label><label>Betrag<input id="dAmount"></label>
+ <label>Status<select id="dStatus"><option>offen</option><option>eingereicht</option><option>bezahlt</option><option>PRÜFEN</option></select></label>
+ <label class="full">Notiz<input id="dNote"></label><button class="btn yellow full">Speichern</button></form></section>`}
+function connectionsPanel(){const c=(overview&&overview.connections)||{};
+ const card=(icon,name,state,desc,href,label)=>`<section class="panel"><h2>${icon} ${name}</h2><p><span class="pill ${state==='live'?'work':state==='link'?'open':'pause'}">${state==='live'?'● live verbunden':state==='link'?'↗ verlinkt':'◐ Backend-Update nötig'}</span></p><p class="muted">${desc}</p>${href?`<a class="btn yellow" target="_blank" rel="noopener" href="${href}">${label} ↗</a>`:''}</section>`;
+ return `<div class="grid"><div>
+ ${card('📅','Google Kalender',c.calendar&&c.calendar.ok?'live':'link','Betriebskalender info@meckenheim-taxi.de, Europe/Berlin. Fahrten nur dort, privat strikt getrennt.','https://calendar.google.com/','Kalender öffnen')}
+ ${card('📊','Google Sheets',c.sheets&&c.sheets.ok?'live':'link','Gemeinsame Datenbank: Fahrer, Schicht, Aufträge, Chat, Kunden, Abrechnung, Unterschriften, DMRZ.',(c.sheets&&c.sheets.url)||'https://docs.google.com/spreadsheets/d/1iV5_XYDIVF3suJQkXLfwwsP2DbTecih271gxmyEQc2M/edit','Datenbank öffnen')}
+ ${card('🗂','Google Drive',c.drive&&c.drive.ok?'live':'link','Bilder, Scans, Verordnungen/Genehmigungen im Kundenordner ablegen und verlinken.','https://drive.google.com/','Drive öffnen')}
+ ${card('💬','Chat & Gruppenchat','live','Fahrer-App Chat, Gruppenchat, Fotos und Scans laufen über dasselbe Backend.','../','Fahrer-App öffnen')}
+ </div><div>
+ ${card('🗺','Live-Karte & Verkehr','live','Fahrer nur in Schicht, Stau/Baustellen/Sperrungen direkt in der Karte (Autobahn GmbH).',null,'')}
+ ${card('🏢','TaxiPro Zentrale','link','Krankenfahrten, Rechnungsfahrten, Serien, Monatslisten, Unterschriften, Kunden, Kalender.','../../dispatch.html','Zentrale öffnen')}
+ ${card('⚙️','Apps Script Backend',overview?'live':'update','Version 2.0 bringt Kunden/Abrechnung/Unterschriften/DMRZ + Kalender/Sheets/Drive-Status. Gleiche /exec-URL bleibt.','https://script.google.com/home/projects/1qvmN9jI7YqsSYWOf6lIhyfemriffShBvE0rU8kQ-PwWxpXmFXX5ew3CJ/edit','Backend öffnen')}
+ ${card('🐙','GitHub Pages','live','Gleicher Link für Fahrer-App und Dispo, Updates automatisch über Internet.','https://github.com/Sero91ak/taxipro-dispatch','Repo öffnen')}
+ </div></div>`}
+function chatPanel(){const msgs=[...data.messages].slice(-40).reverse();
+ return `<section class="panel"><h2>💬 Chat · Gruppe & Fahrer</h2>
+ <form class="form" onsubmit="return chatSend(event)"><label>An<select id="chatTo" onchange="chatTarget=this.value">
+ <option value="gruppe" ${chatTarget==='gruppe'?'selected':''}>👥 Gruppe alle</option>
+ ${data.drivers.filter(d=>!d.isAdmin).map(d=>`<option value="${d.id}" ${String(chatTarget)===String(d.id)?'selected':''}>${esc(d.name)} · ${esc(d.vehicle||'')}</option>`).join('')}</select></label>
+ <label class="full">Nachricht<input id="chatText" required placeholder="Nachricht an Fahrer oder Gruppe …"></label>
+ <button class="btn yellow full">Senden</button></form></section>
+ <section class="panel"><h2>Letzte Nachrichten</h2>${msgs.map(m=>`<div class="msg"><b>${esc(m.driverName||driverName(m.driverId))}</b> <span class="muted small">${fmt(m.createdAt)} · ${esc(m.direction||'')}</span><br>${esc(m.text||m.kind||'')}${m.imageUrl?`<br><img src="${m.imageUrl}" alt="Bild" style="max-width:320px;width:100%;border-radius:12px;margin-top:6px">`:''}</div>`).join('')||'<p class="muted">Noch keine Nachrichten.</p>'}</section>`}
+window.chatSend=async e=>{e.preventDefault();const t=$('chatText').value.trim();if(!t)return false;
+ try{if(mode==='full'){const group=chatTarget==='gruppe';const r=await post({action:'messageSend',args:{token,group,driverId:group?null:Number(chatTarget),text:t,requestId:'req_'+Date.now()}});if(!r.ok)throw new Error(r.error||'Senden fehlgeschlagen')}
+ else{const d=data.drivers.find(x=>String(x.id)===String(chatTarget));const r=await post({action:'chat',name:'Admin',pin,text:t,gruppe:chatTarget==='gruppe'?'Alle':'Zentrale',fahrer:d?d.name:''});if(r&&r.ok===false)throw new Error(r.error||'Senden fehlgeschlagen')}
+ notice='✅ Nachricht gesendet.';await load()}catch(err){notice='⚠️ '+err.message;render()}return false};
+window.saveRecord=async(e,action,args)=>{e.preventDefault();
+ if(mode!=='full'||!overview){notice='◐ Dafür Backend 2.0 im Apps Script bereitstellen (gleiche /exec-URL). Bis dahin TaxiPro-Modul nutzen.';render();return false}
+ try{const r=await post({action,args:{token,...args}});if(!r.ok)throw new Error(r.error||'Speichern fehlgeschlagen');notice='✅ Gespeichert.';await load()}
+ catch(err){notice='⚠️ '+err.message;render()}return false};
+
 function render(){
  if(!data)return renderLogin();
- const titles={dashboard:'📊 Dispo Dashboard',karte:'🗺 Live-Karte',fahrer:'👨‍✈️ Fahrer',auftraege:'🚕 Aufträge',kalender:'📅 Kalender',ai:'🤖 AI & Live-Kommunikation'};
+ const titles={dashboard:'📊 Dispo Dashboard',karte:'🗺 Live-Karte',fahrer:'👨‍✈️ Fahrer',auftraege:'🚕 Aufträge',kalender:'📅 Kalender',kunden:'👥 Kunden',chat:'💬 Chat',abrechnung:'🧾 Abrechnung',unterschriften:'✍️ Unterschriften',dmrz:'🏥 DMRZ',verbindungen:'🔌 Verbindungen',ai:'🤖 AI & Live-Kommunikation'};
  let body='';
- if(view==='dashboard')body=kpis()+`<div class="grid"><div>${mapPanel()}<section class="panel"><h2>🚕 Aufträge</h2>${orderRows(12)}</section></div><div><section class="panel"><h2>👨‍✈️ Fahrer live</h2>${driverRows()}</section>${aiPanel()}</div></div>`;
+ if(view==='dashboard')body=kpis()+`<section class="panel"><div class="row" style="flex-wrap:wrap;gap:8px"><b class="grow">🔌 Alle Verbindungen</b><button class="btn" onclick="go('kalender')">📅 Kalender</button><button class="btn" onclick="go('kunden')">👥 Kunden</button><button class="btn" onclick="go('chat')">💬 Chat</button><button class="btn" onclick="go('abrechnung')">🧾 Abrechnung</button><button class="btn" onclick="go('unterschriften')">✍️ Unterschriften</button><button class="btn" onclick="go('dmrz')">🏥 DMRZ</button><button class="btn yellow" onclick="go('verbindungen')">🔌 Status</button></div></section>`+`<div class="grid"><div>${mapPanel()}<section class="panel"><h2>🚕 Aufträge</h2>${orderRows(12)}</section></div><div><section class="panel"><h2>👨‍✈️ Fahrer live</h2>${driverRows()}</section>${aiPanel()}</div></div>`;
  else if(view==='karte')body=`<div class="grid"><div>${mapPanel()}</div><section class="panel"><h2>👨‍✈️ Fahrerliste</h2>${driverRows()}</section></div>`;
  else if(view==='fahrer')body=`<section class="panel"><h2>👨‍✈️ Alle Fahrer</h2>${driverRows()}</section>`;
  else if(view==='auftraege')body=`<div class="grid"><section class="panel"><h2>🚕 Aufträge</h2>${orderRows(80)}</section><div>${orderForm()}</div></div>`;
  else if(view==='kalender')body=calendar()+`<section class="panel"><h2>🚕 Kommende Aufträge</h2>${orderRows(30)}</section>`;
+ else if(view==='kunden')body=customersPanel();
+ else if(view==='chat')body=`<div class="grid"><div>${chatPanel()}</div><div>${aiPanel()}</div></div>`;
+ else if(view==='abrechnung')body=billingPanel();
+ else if(view==='unterschriften')body=signaturesPanel();
+ else if(view==='dmrz')body=dmrzPanel();
+ else if(view==='verbindungen')body=connectionsPanel();
  else if(view==='ai')body=`<div class="grid"><div>${aiPanel()}</div><div>${orderForm()}</div></div>`;
  $('app').innerHTML=`<div class="shell"><aside class="side"><div class="brand">🚕 Taxi-Zentrum<small>Dispo Dashboard</small></div>
  ${Object.entries(titles).map(([k,v])=>`<button class="nav ${view===k?'on':''}" onclick="go('${k}')">${v}</button>`).join('')}
- <span class="sp"></span><a href="../">📱 Fahrer-App</a><a href="../../">🏢 TaxiPro Zentrale</a><button class="nav" onclick="logout()">Abmelden</button><div class="sync">Sync ${lastSync?fmt(lastSync):'–'} · ${esc(mode)} · v1.9.0</div></aside>
+ <span class="sp"></span><a href="../">📱 Fahrer-App</a><a href="../../">🏢 TaxiPro Zentrale</a><button class="nav" onclick="logout()">Abmelden</button><div class="sync">Sync ${lastSync?fmt(lastSync):'–'} · ${esc(mode)} · v2.0.0</div></aside>
  <main><div class="top"><div><h1>${titles[view]}</h1><p>Groß für PC & iPad · Live alle 15 Sekunden · gleicher Linkbereich</p></div><span class="sp"></span><button class="btn" onclick="load()">↻ Aktualisieren</button><button class="btn yellow" onclick="go('auftraege')">＋ Auftrag</button></div>
  ${notice?`<div class="notice">${esc(notice)}</div>`:''}${body}</main></div>`;
  if(view==='dashboard'||view==='karte')setTimeout(initMap,30);

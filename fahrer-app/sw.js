@@ -1,4 +1,4 @@
-const VERSION = 'taxi-fahrer-app-v1.9.0';
+const VERSION = 'taxi-fahrer-app-v2.0.0';
 const FILES = ['./','index.html','styles.css','app.js','config.js','manifest.webmanifest','dispo/','dispo/index.html','dispo/dispo.css','dispo/dispo.js','assets/radar-fest.json','assets/hatch-maps.css','assets/hatch-maps.js','assets/map_helpers.js',
   '../apple-touch-icon.png','../icon-192.png','../icon-512.png'];
 self.addEventListener('install', event => {
