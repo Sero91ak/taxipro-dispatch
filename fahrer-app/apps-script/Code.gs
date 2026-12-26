@@ -312,7 +312,7 @@ function pinProblem_(pin, exceptDriverId) {
 }
 function isSerhat_(d) { return d && Number(d.id) === 1 && String(d.name).trim().toLowerCase() === 'serhat'; }
 function drivers_() {
-  return rows_('Fahrer').sort(function(a,b){ return Number(a.sort)-Number(b.sort); });
+  return rows_('Fahrer').filter(function(d){ return Number(d.id) >= 1 && String(d.name || '').trim(); }).sort(function(a,b){ return Number(a.sort)-Number(b.sort); });
 }
 function publicDriver_(d, full) {
   const o = {id:Number(d.id), name:String(d.name), vehicle:d.vehicle || null, gender:String(d.gender||'m'),
