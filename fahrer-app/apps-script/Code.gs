@@ -6,7 +6,7 @@
  * Der Einrichtungscode steht nur im Ausführungsprotokoll und in Script Properties.
  */
 const TZ = 'Europe/Berlin';
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '3.0.0';
 const API_VERSION = 2;
 const SEED = [
   [1,'Serhat','Dispo / Admin','m','#111111','crown','',1,1,0],
@@ -33,7 +33,9 @@ const TABLES = {
   Anfragen:['requestId','action','actorHash','resultJson','createdAt'],
   Kunden:['id','name','address','phone','type','area','note','updatedAt'],
   Abrechnung:['id','customer','area','month','amount','status','note','updatedAt'],
-  Unterschriften:['id','customer','month','status','link','note','updatedAt'],
+  Unterschriften:['id','customer','month','status','link','note','updatedAt','notifiedAt','readAt','driverId'],
+  Streckenpunkte:['id','driverId','lat','lng','accuracy','speed','heading','at'],
+  KalenderZuordnung:['id','eventId','driverId','status','note','updatedAt'],
   DMRZ:['id','invoice','original','amount','status','note','updatedAt']
 };
 
@@ -372,10 +374,15 @@ function imageData_(fileId) {
   } catch (e) { return null; }
 }
 
+
+function haversineM_(a,b,c,d){var R=6371000,x=(c-a)*Math.PI/180,y=(d-b)*Math.PI/180;var h=Math.sin(x/2)*Math.sin(x/2)+Math.cos(a*Math.PI/180)*Math.cos(c*Math.PI/180)*Math.sin(y/2)*Math.sin(y/2);return 2*R*Math.asin(Math.sqrt(h));}
+function tripType_(title,color){var t=String(title||'').toUpperCase();if(String(color)==='11'||t.indexOf('KTS')>=0)return t.indexOf(' BF')>=0?'KTS BF':t.indexOf(' NB')>=0?'KTS NB':'KTS PRÜFEN';if(String(color)==='5'||/\b(RE|RSVG|BG)\b/.test(t))return 'RE';if(String(color)==='10'||/\bFP\b/.test(t))return 'FP';if(t.indexOf('PRIVAT')>=0)return 'Privat';return 'Barfahrt';}
+function berlinDay_(ms){return Utilities.formatDate(new Date(ms),TZ,'yyyy-MM-dd');}
+
 const ACTIONS = {
   health: function() {
     return {ok:true, version:APP_VERSION, apiVersion:API_VERSION, serverTime:Date.now(),
-      capabilities:['bootstrap','login','shift','orders','calendar','chat','scan','live-location','dispo-overview','customers','billing','signatures','dmrz','sheets','drive']};
+      capabilities:['bootstrap','login','shift','orders','calendar-readonly','calendar-assign','track-control','chat','scan','live-location','dispo-overview','customers','billing','signatures','signature-notifications','dmrz','sheets','drive']};
   },
   bootstrap: function() {
     const all = drivers_().filter(function(d){ return Number(d.active) === 1; });
@@ -486,6 +493,14 @@ const ACTIONS = {
     const existing = rows_('Standorte').filter(function(r){ return Number(r.driverId)===Number(me.id); })[0];
     if (existing) updateRow_('Standorte', existing._row, vals);
     else appendRowObj_('Standorte', vals);
+    const pts=rows_('Streckenpunkte').filter(function(r){return Number(r.driverId)===Number(me.id);}).sort(function(a,b){return Number(b.at)-Number(a.at);});
+    const lastPt=pts[0]; const dist=lastPt?haversineM_(Number(lastPt.lat),Number(lastPt.lng),vals.lat,vals.lng):999;
+    if(!lastPt||vals.updatedAt-Number(lastPt.at)>=20000||dist>=30){
+      var speed=vals.speed;
+      if((speed===''||speed==null)&&lastPt&&vals.updatedAt>Number(lastPt.at))speed=dist/((vals.updatedAt-Number(lastPt.at))/1000);
+      append_('Streckenpunkte',{driverId:Number(me.id),lat:vals.lat,lng:vals.lng,accuracy:vals.accuracy,speed:speed==null?'':speed,heading:vals.heading,at:vals.updatedAt});
+      if(pts.length>20000){pts.slice(19000).sort(function(a,b){return b._row-a._row;}).forEach(function(r){deleteRow_('Streckenpunkte',r._row);});}
+    }
     return {ok:true, error:null, updatedAt:vals.updatedAt};
   },
   locationStop: function(args) { const me=auth_(args.token); clearLocation_(me.id); return {ok:true}; },
@@ -613,7 +628,9 @@ const ACTIONS = {
     var clean=function(name){ return rows_(name).map(function(r){ var o={}; Object.keys(r).forEach(function(k){ if(k!=='_row') o[k]=r[k]; }); return o; }); };
     return {ok:true, version:APP_VERSION,
       connections:{calendar:{ok:calOk,name:calName||'info@meckenheim-taxi.de'},sheets:{ok:!!sheetUrl,url:sheetUrl},drive:{ok:driveOk}},
-      customers:clean('Kunden'), billing:clean('Abrechnung'), signatures:clean('Unterschriften'), dmrz:clean('DMRZ')};
+      customers:clean('Kunden'), billing:clean('Abrechnung'), signatures:clean('Unterschriften'), dmrz:clean('DMRZ'),
+      signatureNotifications:clean('Unterschriften').filter(function(r){return !r.readAt||['offen','gesendet','PRÜFEN'].indexOf(String(r.status))>=0;}),
+      calendar:{readOnly:true,id:'info@meckenheim-taxi.de',deleteInApp:false}};
   },
   customerSave: function(args) { authAdmin_(args.token); if(!String(args.name||'').trim()) throw new Error('Name fehlt.');
     const dupC = rows_('Kunden').some(function(r){ return String(r.name).trim().toLowerCase()===String(args.name).trim().toLowerCase() && String(r.area||'').trim().toLowerCase()===String(args.area||'').trim().toLowerCase(); });
@@ -635,6 +652,81 @@ const ACTIONS = {
     const row = rows_(args.table).filter(function(r){ return Number(r.id)===Number(args.id); })[0];
     if (!row) return {ok:false,error:'Eintrag nicht gefunden.'};
     deleteRow_(args.table, row._row); return {ok:true}; },
+
+  calendarTrips: function(args) {
+    authAdmin_(args.token);
+    var cal=CalendarApp.getCalendarById('info@meckenheim-taxi.de');
+    if(!cal) throw new Error('Betriebskalender info@meckenheim-taxi.de nicht erreichbar.');
+    var from=args.from?new Date(args.from+'T00:00:00'):new Date(Date.now()-86400000);
+    var to=args.to?new Date(args.to+'T23:59:59'):new Date(Date.now()+14*86400000);
+    if(isNaN(from)||isNaN(to)||to<from)throw new Error('Zeitraum prüfen.');
+    if(to-from>62*86400000)throw new Error('Maximal 62 Tage je Abruf.');
+    var assign={};rows_('KalenderZuordnung').forEach(function(r){assign[String(r.eventId)]=r;});
+    var events=cal.getEvents(from,to).map(function(ev){
+      var id='';try{id=ev.getId();}catch(e){}
+      var color='';try{color=ev.getColor();}catch(e){}
+      var a=assign[id]||{};
+      return {id:id,title:ev.getTitle(),start:ev.getStartTime().getTime(),end:ev.getEndTime().getTime(),
+        allDay:ev.isAllDayEvent(),location:ev.getLocation()||'',description:String(ev.getDescription()||'').slice(0,2000),
+        color:String(color||''),type:tripType_(ev.getTitle(),color),driverId:a.driverId===''?null:(a.driverId==null?null:Number(a.driverId)),
+        assignmentStatus:a.status||'offen',assignmentNote:a.note||'',readOnly:true};
+    }).sort(function(a,b){return a.start-b.start;});
+    return {ok:true,readOnly:true,deleteInApp:false,calendar:'info@meckenheim-taxi.de',trips:events};
+  },
+  calendarAssign: function(args) {
+    authAdmin_(args.token);
+    if(!String(args.eventId||''))throw new Error('Kalenderfahrt fehlt.');
+    var row=rows_('KalenderZuordnung').filter(function(r){return String(r.eventId)===String(args.eventId);})[0];
+    var vals={eventId:String(args.eventId),driverId:args.driverId==null||args.driverId===''? '':Number(args.driverId),
+      status:String(args.status||'zugeordnet').slice(0,40),note:String(args.note||'').slice(0,300),updatedAt:Date.now()};
+    if(row)updateRow_('KalenderZuordnung',row._row,vals);else append_('KalenderZuordnung',vals);
+    return {ok:true,readOnlyCalendar:true};
+  },
+  orderAssign: function(args) {
+    authAdmin_(args.token);
+    var o=rows_('Auftraege').filter(function(x){return Number(x.id)===Number(args.id);})[0];
+    if(!o)return {ok:false,error:'Auftrag nicht gefunden.'};
+    updateRow_('Auftraege',o._row,{driverId:args.driverId==null||args.driverId===''? '':Number(args.driverId)});
+    return {ok:true};
+  },
+  trackControl: function(args) {
+    var me=auth_(args.token);var isAdmin=Number(me.isAdmin)===1;
+    var from=args.from?new Date(args.from+'T00:00:00').getTime():Date.now()-86400000;
+    var to=args.to?new Date(args.to+'T23:59:59').getTime():Date.now();
+    if(to-from>366*86400000)throw new Error('Maximal 12 Monate je Abruf.');
+    var only=isAdmin?(args.driverId?Number(args.driverId):null):Number(me.id);
+    var pts=rows_('Streckenpunkte').filter(function(r){return Number(r.at)>=from&&Number(r.at)<=to&&(!only||Number(r.driverId)===only);})
+      .sort(function(a,b){return Number(a.at)-Number(b.at);});
+    var by={};
+    pts.forEach(function(r){
+      var id=Number(r.driverId);if(!by[id])by[id]={driverId:id,points:0,distanceM:0,maxSpeedKmh:0,speedSum:0,speedN:0,last:null,days:{}};
+      var b=by[id],day=berlinDay_(Number(r.at));if(!b.days[day])b.days[day]={day:day,points:0,distanceM:0,maxSpeedKmh:0};
+      var d=b.days[day];b.points++;d.points++;
+      if(b.last&&Number(r.at)-Number(b.last.at)<30*60000){var dist=haversineM_(Number(b.last.lat),Number(b.last.lng),Number(r.lat),Number(r.lng));if(dist<5000){b.distanceM+=dist;d.distanceM+=dist;}}
+      var kmh=r.speed===''?0:Number(r.speed)*3.6;if(kmh>0&&kmh<220){b.maxSpeedKmh=Math.max(b.maxSpeedKmh,kmh);d.maxSpeedKmh=Math.max(d.maxSpeedKmh,kmh);b.speedSum+=kmh;b.speedN++;}
+      b.last=r;
+    });
+    var names={};drivers_().forEach(function(d){names[d.id]=d.name;});
+    var summary=Object.keys(by).map(function(id){var b=by[id];return{driverId:Number(id),driverName:names[id]||('Fahrer '+id),points:b.points,
+      distanceKm:Math.round(b.distanceM/10)/100,maxSpeedKmh:Math.round(b.maxSpeedKmh),avgSpeedKmh:b.speedN?Math.round(b.speedSum/b.speedN):0,
+      days:Object.keys(b.days).sort().map(function(k){var d=b.days[k];return{day:d.day,points:d.points,distanceKm:Math.round(d.distanceM/10)/100,maxSpeedKmh:Math.round(d.maxSpeedKmh)};})};});
+    var step=Math.max(1,Math.ceil(pts.length/2000));
+    var sampled=pts.filter(function(_,i){return i%step===0;}).map(function(r){return{driverId:Number(r.driverId),lat:Number(r.lat),lng:Number(r.lng),speedKmh:r.speed===''?null:Math.round(Number(r.speed)*3.6),at:Number(r.at)};});
+    return {ok:true,from:from,to:to,summary:summary,points:sampled,totalPoints:pts.length};
+  },
+  signatureUpdate: function(args) {
+    authAdmin_(args.token);
+    var row=args.id?rows_('Unterschriften').filter(function(r){return Number(r.id)===Number(args.id);})[0]:null;
+    if(!row&&args.customer&&args.month)row=rows_('Unterschriften').filter(function(r){return String(r.customer)===String(args.customer)&&String(r.month)===String(args.month);})[0];
+    var vals={customer:String(args.customer||(row&&row.customer)||'').slice(0,100),month:String(args.month||(row&&row.month)||'').slice(0,20),
+      status:String(args.status||(row&&row.status)||'offen').slice(0,40),link:String(args.link!=null?args.link:(row&&row.link)||'').slice(0,500),
+      note:String(args.note!=null?args.note:(row&&row.note)||'').slice(0,300),updatedAt:Date.now(),
+      notifiedAt:args.notified?Date.now():((row&&row.notifiedAt)||''),readAt:args.read?Date.now():((row&&row.readAt)||''),
+      driverId:args.driverId==null?((row&&row.driverId)||''):Number(args.driverId)};
+    if(!vals.customer)throw new Error('Kunde fehlt.');
+    if(row)updateRow_('Unterschriften',row._row,vals);else append_('Unterschriften',vals);
+    return {ok:true};
+  },
   exportCsv: function(args) {
     const me = auth_(args.token);
     const month = String(args.month||'');

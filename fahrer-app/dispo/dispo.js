@@ -2,7 +2,7 @@
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const API=(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.API_URL)||'';
 const ROSTER=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,color:['#f2b705','#2563eb','#db2777','#7c3aed','#059669','#0891b2','#ea580c','#65a30d','#111827','#b42318','#0f766e'][i]}));
-let overview=null, query='', chatTarget='gruppe', trafficAt=0, pendingAiOrder=null;
+let overview=null, query='', chatTarget='gruppe', trafficAt=0, pendingAiOrder=null, calendarTrips=[], calendarError='', trackData=null, selectedDriver=null, map3d=true, mapFollow=true, mapZoom=12, trackFrom=new Date().toLocaleDateString('en-CA',{timeZone:'Europe/Berlin'}), trackTo=trackFrom, trackDriver='';
 let pin=sessionStorage.getItem('dispo-pin')||'', token=sessionStorage.getItem('dispo-token')||'', mode='', view='dashboard', data=null, raw=null, error='', notice='', lastSync=0, mapHandle=null, traffic=[], calOffset=0, aiLog=[{from:'ai',text:'Bereit. Beispiel: „Auftrag Ilker 14:30 Meckenheim nach Bonn Dialyse“ oder „Wer ist im Dienst?“'}];
 async function post(payload){let lastErr=null;for(let attempt=0;attempt<2;attempt++){try{const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),25000);let r;try{r=await fetch(API,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload),cache:'no-store',redirect:'follow',signal:ctrl.signal})}finally{clearTimeout(timer)}const t=await r.text();try{return JSON.parse(t)}catch(e){throw new Error('Backend-Antwort nicht lesbar. Bitte erneut versuchen.')}}catch(e){lastErr=e;if(attempt===0)await new Promise(res=>setTimeout(res,800))}}throw new Error(lastErr&&lastErr.name==='AbortError'?'Server antwortet langsam. Bitte erneut auf „Dashboard öffnen“ tippen.':'Verbindung zum Server nicht möglich. Internet prüfen und erneut versuchen.')}
 function arr(x){return Array.isArray(x)?x:[]}
@@ -18,8 +18,16 @@ function normLegacy(r){
  return {me:drivers[0],drivers,events:shifts,orders,messages,locations,vacations:pick(a,['urlaub','vacations']),vehicles:pick(a,['fahrzeuge','vehicles']),blitzer:pick(a,['blitzer']),version:r.version||'Legacy'};
 }
 async function login(p){
- // Legacy-Backend (live 1.7) zuerst: Name Admin/Serhat + PIN.
- // Danach Full-API (Backend 2.0) mit Fahrerliste + Token.
+ // Full-API zuerst. Legacy-Versuche gegen das neue Backend zählten sonst als Fehlversuche
+ // und konnten Serhat aussperren, obwohl die PIN richtig war.
+ try{const b=await post({action:'bootstrap',args:{}});
+  if(b&&b.result&&arr(b.result.drivers).length){
+   const admin=b.result.drivers.find(d=>d.isAdmin)||b.result.drivers[0];
+   const r=await post({action:'login',args:{driverId:admin.id,pin:p}});
+   if(r.result&&r.result.ok&&r.result.token){token=r.result.token;mode='full';sessionStorage.setItem('dispo-token',token);sessionStorage.setItem('dispo-mode','full');return true}
+   throw new Error((r.result&&r.result.error)||'PIN falsch.');
+  }
+ }catch(e){if(/PIN|gesperrt|Fehlversuche/i.test(e.message))throw e}
  let legacyError='';
  for(const name of ['Admin','Serhat']){
   try{const r=await post({action:'login',name,pin:p});
@@ -27,14 +35,6 @@ async function login(p){
    if(r&&r.error){legacyError=String(r.error);if(/pin|passwort/i.test(legacyError))break}
   }catch(e){legacyError=e.message}
  }
- try{const b=await post({action:'bootstrap',args:{}});
-  if(b&&b.result&&arr(b.result.drivers).length){
-   const admin=b.result.drivers.find(d=>d.isAdmin)||b.result.drivers[0];
-   const r=await post({action:'login',args:{driverId:admin.id,pin:p}});
-   if(r.result&&r.result.ok&&r.result.token){token=r.result.token;mode='full';sessionStorage.setItem('dispo-token',token);sessionStorage.setItem('dispo-mode','full');return true}
-   throw new Error((r.result&&r.result.error)||legacyError||'PIN falsch.');
-  }
- }catch(e){if(e.message&&e.message!=='PIN falsch.')throw e;throw new Error(legacyError||e.message||'PIN falsch.')}
  throw new Error(legacyError||'PIN falsch. Bitte Admin-PIN prüfen.');
 }
 async function load(){
@@ -42,7 +42,7 @@ async function load(){
  const wasLoggedIn=!!data;
  try{
   if(!mode)await login(pin);
-  if(mode==='full'){const r=await post({action:'state',args:{token}});if(!r.ok||!r.result)throw new Error(r.error||'State fehlt');data=r.result;data.vehicles=data.vehicles||[];data.blitzer=data.blitzer||[];try{const ov=await post({action:'dispoOverview',args:{token}});overview=(ov&&ov.result&&ov.result.ok)?ov.result:null}catch(e){overview=null}}
+  if(mode==='full'){const r=await post({action:'state',args:{token}});if(!r.ok||!r.result)throw new Error(r.error||'State fehlt');data=r.result;data.vehicles=data.vehicles||[];data.blitzer=data.blitzer||[];try{const ov=await post({action:'dispoOverview',args:{token}});overview=(ov&&ov.result&&ov.result.ok)?ov.result:null}catch(e){overview=null}try{const ct=await post({action:'calendarTrips',args:{token}});calendarTrips=arr(ct&&ct.result&&ct.result.trips);calendarError=ct&&ct.result&&ct.result.ok?'':((ct&&ct.error)||'Kalender Backend 3.0 nötig')}catch(e){calendarError=e.message}try{const tr=await post({action:'trackControl',args:{token,from:trackFrom,to:trackTo,driverId:trackDriver?Number(trackDriver):null}});trackData=(tr&&tr.result&&tr.result.ok)?tr.result:null}catch(e){trackData=null}}
   else if(raw&&raw.live){data=normLegacy(raw);overview=null;raw=null}
   else{let r=await post({action:'live',name:'Admin',pin});if(!r.ok)r=await post({action:'live',name:'Serhat',pin});if(!r.ok)throw new Error(r.error||'Live-Daten nicht erreichbar.');raw=null;data=normLegacy(r);overview=null}
   lastSync=Date.now();error='';render();loadTraffic();
@@ -63,7 +63,7 @@ window.go=v=>{view=v;render()};
 function freshLoc(){const now=Date.now();return data.locations.filter(l=>!l.updatedAt||now-l.updatedAt<5*60*1000)}
 function kpis(){const work=data.drivers.filter(d=>!d.isAdmin&&status(d.id)[0]==='work').length,pause=data.drivers.filter(d=>status(d.id)[0]==='pause').length,open=data.orders.filter(o=>!['erledigt','gelöscht','loeschen','abgesagt'].includes(String(o.status).toLowerCase())).length;return`<section class="kpis">
 <div class="kpi"><b>${work}</b><span>🟢 Im Dienst</span></div><div class="kpi"><b>${pause}</b><span>⏸ Pause</span></div><div class="kpi"><b>${freshLoc().length}</b><span>📍 Live-Standorte</span></div><div class="kpi"><b>${open}</b><span>🚕 Offene Aufträge</span></div><div class="kpi"><b>${traffic.length}</b><span>🚦 Verkehrsmeldungen</span></div></section>`}
-function driverRows(){return data.drivers.filter(d=>d.active!==0).map(d=>{const s=status(d.id),l=freshLoc().find(x=>Number(x.driverId)===Number(d.id));return`<div class="row"><span class="avatar" style="background:${esc(d.color||'#f2b705')}">🚕</span><span class="grow"><b>${esc(d.name)}</b><br><span class="muted small">${esc(d.vehicle||'')} ${l?'· 📍 live'+(l.speed!=null?' · '+Math.round(l.speed*3.6)+' km/h':''):''}</span></span><span class="pill ${s[0]}">${s[1]}</span></div>`}).join('')}
+function driverRows(){return data.drivers.filter(d=>d.active!==0).map(d=>{const s=status(d.id),l=freshLoc().find(x=>Number(x.driverId)===Number(d.id));return`<div class="row clickable" onclick="selectDriver(${d.id})"><span class="avatar" style="background:${esc(d.color||'#f2b705')}">🚕</span><span class="grow"><b>${esc(d.name)}</b><br><span class="muted small">${esc(d.vehicle||'')} ${l?'· 📍 live'+(l.speed!=null?' · '+Math.round(l.speed*3.6)+' km/h':''):''}</span></span><span class="pill ${s[0]}">${s[1]}</span></div>`}).join('')}
 function orderRows(limit=30){const list=[...data.orders].sort((a,b)=>new Date(b.pickupAt||b.createdAt)-new Date(a.pickupAt||a.createdAt)).slice(0,limit);return list.length?`<table><tr><th>Zeit</th><th>Auftrag</th><th>Fahrer</th><th>Status</th></tr>${list.map(o=>`<tr><td>${fmt(o.pickupAt||o.createdAt)}</td><td><b>${esc(o.title||'Auftrag')}</b><br><span class="muted small">${esc(o.fromPlace||'')} ${o.toPlace?'→ '+esc(o.toPlace):''} ${esc(o.details||'')}</span></td><td>${esc(o.driverName||driverName(o.driverId))}</td><td><span class="pill open">${esc(o.status||'offen')}</span>${!['erledigt','abgesagt'].includes(String(o.status).toLowerCase())?` <button class="btn" onclick="orderStatusDispo(${o.id},'erledigt')">Erledigt</button> <button class="btn" onclick="orderStatusDispo(${o.id},'abgesagt')">Absagen</button>`:''}</td></tr>`).join('')}</table>`:'<p class="muted">Keine Aufträge im Backend. Neuen Auftrag rechts anlegen oder per AI-Befehl senden.</p>'}
 function orderForm(){return`<section class="panel"><h2>➕ Neuer Auftrag</h2><form class="form" onsubmit="return createOrder(event)">
 <label>Fahrer<select id="oDriver"><option value="">Offen / alle</option>${data.drivers.filter(d=>!d.isAdmin).map(d=>`<option value="${d.id}">${esc(d.name)} · ${esc(d.vehicle||'')}</option>`).join('')}</select></label>
@@ -111,8 +111,8 @@ function initMap(){const el=$('map');if(!el||!window.MapHelpers)return;const pla
  const lines={type:'FeatureCollection',features:traffic.filter(x=>x.geometry&&x.geometry.type==='LineString').map(x=>({type:'Feature',geometry:x.geometry,properties:{kind:x.svc,title:x.title}}))};
  const points={type:'FeatureCollection',features:traffic.map(x=>({type:'Feature',geometry:{type:'Point',coordinates:[x.lng,x.lat]},properties:{kind:x.svc,title:x.title}}))};
  const color=['match',['get','kind'],'warning','#d92d20','roadworks','#f79009','closure','#111827','#d92d20'];
- try{if(mapHandle&&mapHandle.destroy)mapHandle.destroy();mapHandle=MapHelpers.mountMap(el,{places,center:places[0]||{lat:50.627,lng:7.022},zoom:11,baseStyle:'light',overlays:[{id:'traffic',data:lines,layers:[{id:'tl',type:'line',source:'traffic',paint:{'line-color':color,'line-width':5,'line-opacity':.9}}]},{id:'tp',data:points,layers:[{id:'tpt',type:'circle',source:'tp',paint:{'circle-color':color,'circle-radius':6,'circle-stroke-color':'#fff','circle-stroke-width':2}}]}],marker:p=>`<div style="background:#f2b705;border:2px solid #111827;border-radius:999px;padding:4px 8px;font-weight:800">🚕 ${esc(p.label)}</div>`,tooltip:f=>f.properties.title||'Verkehr'},()=>{el.innerHTML='<p style="padding:20px">Karte lädt nicht. Fahrerliste und Meldungen bleiben verfügbar.</p>'})}catch(e){el.innerHTML='<p style="padding:20px">Karte nicht verfügbar.</p>'}}
-function mapPanel(){return`<section class="panel"><h2>🗺 Live-Karte · Fahrer · Verkehr · Stau · Baustellen</h2><div id="map"></div><p class="map-note">🔴 Stau/Warnung · 🟠 Baustelle · ⚫ Sperrung · 🚕 Fahrer nur während Schicht. Quelle: Autobahn GmbH des Bundes.</p>
+ try{if(mapHandle&&mapHandle.destroy)mapHandle.destroy();mapHandle=MapHelpers.mountMap(el,{places,center:(mapFollow&&places.find(x=>x.driverId===selectedDriver))||places[0]||{lat:50.627,lng:7.022},zoom:mapZoom,baseStyle:'light',overlays:[{id:'traffic',data:lines,layers:[{id:'tl',type:'line',source:'traffic',paint:{'line-color':color,'line-width':5,'line-opacity':.9}}]},{id:'tp',data:points,layers:[{id:'tpt',type:'circle',source:'tp',paint:{'circle-color':color,'circle-radius':6,'circle-stroke-color':'#fff','circle-stroke-width':2}}]}],marker:p=>`<div style="background:#f2b705;border:2px solid #111827;border-radius:999px;padding:4px 8px;font-weight:800">🚕 ${esc(p.label)}</div>`,tooltip:f=>f.properties.title||'Verkehr'},()=>{el.innerHTML='<p style="padding:20px">Karte lädt nicht. Fahrerliste und Meldungen bleiben verfügbar.</p>'})}catch(e){el.innerHTML='<p style="padding:20px">Karte nicht verfügbar.</p>'}}
+function mapPanel(){return`<section class="panel"><div class="row wrap"><h2 class="grow">🗺 Live Tracker · 3D · Verkehr</h2><button class="btn ${map3d?'yellow':''}" onclick="map3d=!map3d;render()">${map3d?'2D':'3D Gebäude'}</button><button class="btn ${mapFollow?'yellow':''}" onclick="mapFollow=!mapFollow;render()">Folgen</button><button class="btn" onclick="mapZoom=Math.max(9,mapZoom-1);render()">−</button><button class="btn" onclick="mapZoom=Math.min(18,mapZoom+1);render()">+</button></div><div class="map3dwrap ${map3d?'is3d':''}"><div id="map"></div></div><p class="map-note">🔴 Stau/Warnung · 🟠 Baustelle · ⚫ Sperrung · 🚕 Fahrer nur während Schicht. Quelle: Autobahn GmbH des Bundes.</p>
 ${traffic.slice(0,8).map(x=>`<div class="row"><span>${x.svc==='warning'?'🔴':x.svc==='roadworks'?'🚧':'⛔'}</span><span class="grow"><b>${esc(x.road)}</b> ${esc(x.title||'')}</span></div>`).join('')||'<p class="muted">Verkehr wird geladen …</p>'}</section>`}
 
 const TAXIPRO='../../index.html?mode=dispatch';
@@ -140,7 +140,7 @@ function billingPanel(){const rows=arr(overview&&overview.billing);const done=da
  <button class="btn yellow full">Speichern</button></form></section>`}
 function signaturesPanel(){const rows=arr(overview&&overview.signatures);return `<section class="panel"><div class="row"><h2 class="grow">✍️ Monatszettel & Unterschriften</h2>${tpLink('signatures','TaxiPro Unterschriften')}${tpLink('monthly-list','Monatslisten')}</div>
  <p class="muted">Ein Server für alle Kunden, privater Link je Zettel, Meldung nur an info@meckenheim-taxi.de mit PDF. Nur gefahrene Fahrten, Schwarz-Weiß-Druck.</p>
- ${rows.map(r=>`<div class="row"><span class="grow"><b>${esc(r.customer)}</b> · ${esc(r.month||'')}<br><span class="muted small">${esc(r.note||'')}</span></span><span class="pill open">${esc(r.status||'offen')}</span>${r.link?`<a class="btn" target="_blank" rel="noopener" href="${esc(r.link)}">Link ↗</a>`:''}</div>`).join('')||'<p class="muted">Noch keine Unterschriftenzeilen im neuen Backend.</p>'}</section>
+ ${rows.map(r=>`<div class="row"><span class="grow"><b>${esc(r.customer)}</b> · ${esc(r.month||'')}<br><span class="muted small">${esc(r.note||'')}</span></span><span class="pill open">${esc(r.status||'offen')}</span>${r.link?`<a class="btn" target="_blank" rel="noopener" href="${esc(r.link)}">Link ↗</a>`:''}<button class="btn" onclick="sigStatus(${r.id},'unterschrieben')">✓ Unterschrieben</button><button class="btn" onclick="sigStatus(${r.id},'PRÜFEN')">PRÜFEN</button><button class="btn" onclick="shareText('Unterschrift ${esc(r.customer)} ${esc(r.month||'')} ${esc(r.status||'offen')} ${esc(r.link||'')}')">Teilen</button></div>`).join('')||'<p class="muted">Noch keine Unterschriftenzeilen im neuen Backend.</p>'}</section>
  <section class="panel"><h2>➕ Unterschrift verfolgen</h2><form class="form" onsubmit="return saveRecord(event,'signatureSave',{customer:sCust.value,month:sMonth.value,status:sStatus.value,link:sLink.value,note:sNote.value})">
  <label>Kunde<input id="sCust" required></label><label>Monat<input id="sMonth" placeholder="2026-12"></label>
  <label>Status<select id="sStatus"><option>offen</option><option>gesendet</option><option>unterschrieben</option><option>PRÜFEN</option></select></label><label>Link<input id="sLink"></label>
@@ -182,17 +182,65 @@ window.saveRecord=async(e,action,args)=>{e.preventDefault();
  try{const r=await post({action,args:{token,...args}});if(!r.ok)throw new Error(r.error||'Speichern fehlgeschlagen');notice='✅ Gespeichert.';await load()}
  catch(err){notice='⚠️ '+err.message;render()}return false};
 
+function dayKey(t){return new Date(t).toLocaleDateString('en-CA',{timeZone:'Europe/Berlin'})}
+window.shareText=async text=>{try{if(navigator.share)await navigator.share({text});else{await navigator.clipboard.writeText(text);notice='✅ Kopiert zum Weiterleiten.';render()}}catch(e){}};
+window.selectDriver=id=>{selectedDriver=id;view='fahrer';render()};
+window.sigStatus=async(id,status)=>{try{const r=await post({action:'signatureUpdate',args:{token,id,status,read:true}});if(!r.ok)throw new Error(r.error||'Backend 3.0 nötig');notice='✅ Unterschrift '+status+'.';await load()}catch(e){notice='⚠️ '+e.message;render()}};
+window.assignCalendar=async(sel,eventId)=>{try{const r=await post({action:'calendarAssign',args:{token,eventId,driverId:sel.value?Number(sel.value):null,status:sel.value?'zugeordnet':'offen'}});if(!r.ok)throw new Error(r.error||'Backend 3.0 nötig');notice='✅ Fahrer zugeordnet. Kalender wurde nicht verändert.';await load()}catch(e){notice='⚠️ '+e.message;render()}};
+window.saveDriverDispo=async e=>{e.preventDefault();const d=data.drivers.find(x=>x.id===selectedDriver);if(!d)return false;
+ try{const r=await post({action:'driverSave',args:{token,id:d.id,name:fdName.value,vehicle:fdVehicle.value,vehicleNumber:fdNum.value?Number(fdNum.value):null,color:fdColor.value,avatar:d.avatar||'car',gender:d.gender||'m',active:Number(fdActive.value),blitzer:Number(fdBlitzer.value),pin:fdPin.value||undefined,requestId:'req_'+Date.now()}});if(!r.ok||(r.result&&r.result.ok===false))throw new Error(r.error||(r.result&&r.result.error)||'Speichern fehlgeschlagen');notice='✅ Fahrer gespeichert.';await load()}catch(err){notice='⚠️ '+err.message;render()}return false};
+window.loadTrack=async()=>{trackFrom=trFrom.value;trackTo=trTo.value;trackDriver=trDriver.value;await load();view='strecken';render()};
+window.exportTrack=()=>{const rows=[['Fahrer','Tag','km','Max km/h','Punkte']];arr(trackData&&trackData.summary).forEach(x=>arr(x.days).forEach(d=>rows.push([x.driverName,d.day,d.distanceKm,d.maxSpeedKmh,d.points])));
+ const blob=new Blob(['\ufeff'+rows.map(r=>r.join(';')).join('\n')],{type:'text/csv'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='strecken-'+trackFrom+'_'+trackTo+'.csv';a.click()};
+function matrixPanel(){const today=dayKey(Date.now()),trips=calendarTrips.filter(x=>dayKey(x.start)===today&&!x.allDay),un=trips.filter(x=>!x.driverId).length;
+ const sig=arr(overview&&overview.signatureNotifications).length||arr(overview&&overview.signatures).filter(x=>x.status!=='unterschrieben').length;
+ const fast=arr(trackData&&trackData.summary).filter(x=>x.maxSpeedKmh>100).length,next=trips.find(x=>x.start>Date.now());
+ return `<section class="matrix"><button onclick="go('fahrten')"><b>${trips.length}</b><span>📅 Kalenderfahrten heute</span><small>${un} ohne Fahrer · nur lesen</small></button>
+ <button onclick="go('karte')"><b>${freshLoc().length}</b><span>📍 Live Tracker</span><small>3D · Geschwindigkeit · nur Schicht</small></button>
+ <button onclick="go('unterschriften')"><b>${sig}</b><span>✍️ Unterschriften-Meldungen</span><small>offen / PRÜFEN</small></button>
+ <button onclick="go('strecken')"><b>${fast}</b><span>⚠️ Tempo-Auffälligkeiten</span><small>Tag / Monat / GPS</small></button>
+ <button onclick="go('fahrer')"><b>${data.drivers.filter(d=>status(d.id)[0]==='work').length}</b><span>👨‍✈️ Fahrer koordinieren</span><small>bearbeiten · ansetzen · Chat</small></button>
+ <button onclick="go('chat')"><b>${data.messages.filter(m=>!m.readByAdmin).length}</b><span>💬 Neue Nachrichten</span><small>Gruppe · Fotos · Scans</small></button></section>
+ ${next?`<section class="panel nexttrip"><b>Nächste Kalenderfahrt ${fmt(next.start)}</b><span>${esc(next.title)} · ${esc(next.type)} · ${esc(driverName(next.driverId))}</span><button class="btn yellow" onclick="go('fahrten')">Öffnen</button></section>`:''}`}
+function calendarTripsPanel(){const list=[...calendarTrips].filter(x=>!x.allDay).sort((a,b)=>a.start-b.start);
+ return `<section class="panel"><div class="row wrap"><h2 class="grow">📅 Fahrtenliste aus Google Kalender (${list.length})</h2><span class="pill work">🔒 Nur lesen</span><a class="btn" target="_blank" rel="noopener" href="https://calendar.google.com/">Kalender öffnen ↗</a></div>
+ <p class="muted">Alles aus info@meckenheim-taxi.de erscheint hier. <b>Hier wird nichts gelöscht oder verändert.</b> Löschen/Ändern nur direkt im Google Kalender. Fahrer-Zuordnung ist eine sichere Dispo-Notiz daneben.</p>
+ ${calendarError?`<div class="notice">⚠️ ${esc(calendarError)} Nach Backend-Deploy 3.0 erscheinen die Fahrten automatisch.</div>`:''}
+ ${list.map(x=>`<article class="trip"><div class="trip-time"><b>${fmt(x.start)}</b><span class="pill ${x.type.startsWith('KTS')?'pause':x.type==='RE'?'open':'off'}">${esc(x.type)}</span></div>
+ <div class="grow"><b>${esc(x.title)}</b>${x.location?`<br><span class="muted small">📍 ${esc(x.location)}</span>`:''}${x.description?`<details><summary>Details</summary><p class="small">${esc(x.description)}</p></details>`:''}</div>
+ <label class="assign">Fahrer ansetzen<select onchange="assignCalendar(this,'${esc(x.id)}')"><option value="">Offen</option>${data.drivers.filter(d=>!d.isAdmin&&d.active!==0).map(d=>`<option value="${d.id}" ${x.driverId===d.id?'selected':''}>${esc(d.name)} · ${esc(d.vehicle||'')}</option>`).join('')}</select></label>
+ <div class="trip-actions"><button class="btn" onclick="shareText('${esc(fmt(x.start)+' '+x.title+' '+x.type)}')">Teilen</button>${x.location?`<a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(x.location)}">Navigation</a>`:''}</div></article>`).join('')||'<p class="muted">Keine Kalenderfahrten im Zeitraum.</p>'}</section>`}
+function trackPanel(){const sum=arr(trackData&&trackData.summary);
+ return `<section class="panel"><h2>🧭 Strecken-, Tages- & Monatskontrolle</h2><p class="muted">GPS-Punkte nur während laufender Schicht. Pause/Ende stoppt und löscht Live-Position; Verlauf bleibt für Kontrolle.</p>
+ <form class="form" onsubmit="event.preventDefault();loadTrack()"><label>Von<input id="trFrom" type="date" value="${trackFrom}"></label><label>Bis<input id="trTo" type="date" value="${trackTo}"></label>
+ <label>Fahrer<select id="trDriver"><option value="">Alle</option>${data.drivers.filter(d=>!d.isAdmin).map(d=>`<option value="${d.id}" ${String(trackDriver)===String(d.id)?'selected':''}>${esc(d.name)}</option>`).join('')}</select></label>
+ <button class="btn yellow">Kontrolle laden</button><button type="button" class="btn" onclick="exportTrack()">CSV exportieren</button></form>
+ ${sum.map(x=>`<div class="row wrap"><span class="grow"><b>${esc(x.driverName)}</b><br><span class="muted small">${x.points} GPS-Punkte · Ø ${x.avgSpeedKmh} km/h</span></span><b>${x.distanceKm} km</b><span class="pill ${x.maxSpeedKmh>100?'pause':'work'}">Max ${x.maxSpeedKmh} km/h</span></div>
+ ${arr(x.days).map(d=>`<div class="row small"><span class="grow">${esc(d.day)}</span><span>${d.distanceKm} km</span><span>Max ${d.maxSpeedKmh} km/h</span></div>`).join('')}`).join('')||'<p class="muted">Noch keine GPS-Streckenpunkte. Sie entstehen automatisch, sobald ein Fahrer in Schicht mit Standort-Erlaubnis fährt (Backend 3.0).</p>'}</section>`}
+function driverEditPanel(){const d=data.drivers.find(x=>x.id===selectedDriver)||data.drivers.find(x=>!x.isAdmin);if(!d)return'';selectedDriver=d.id;
+ return `<section class="panel"><h2>👨‍✈️ Fahrer bearbeiten & ansetzen</h2><form class="form" onsubmit="return saveDriverDispo(event)">
+ <label>Name<input id="fdName" value="${esc(d.name)}" required></label><label>Wagen / Text<input id="fdVehicle" value="${esc(d.vehicle||'')}"></label>
+ <label>Wagennummer<select id="fdNum"><option value="">–</option>${[1,2,3,4,5,6,7,8,9,10,11,12].map(n=>`<option ${Number(d.vehicleNumber)===n?'selected':''}>${n}</option>`).join('')}</select></label>
+ <label>Farbe<input id="fdColor" type="color" value="${esc(d.color||'#f2b705')}"></label>
+ <label>Aktiv<select id="fdActive"><option value="1" ${d.active!==0?'selected':''}>Aktiv</option><option value="0" ${d.active===0?'selected':''}>Inaktiv</option></select></label>
+ <label>Blitzer-Bereich<select id="fdBlitzer"><option value="0">Nicht frei</option><option value="1" ${d.blitzer?'selected':''}>Freigegeben</option></select></label>
+ <label>Neue eigene PIN (leer = bleibt)<input id="fdPin" inputmode="numeric" maxlength="8" autocomplete="off"></label>
+ <button class="btn yellow full">Fahrer speichern</button></form>
+ <div class="row wrap"><button class="btn" onclick="chatTarget='${d.id}';go('chat')">💬 Nachricht</button><button class="btn" onclick="go('auftraege')">🚕 Auftrag ansetzen</button><button class="btn" onclick="trackDriver='${d.id}';go('strecken')">🧭 Strecken</button><button class="btn" onclick="mapFollow=true;go('karte')">📍 Live verfolgen</button></div></section>`}
+
 function render(){
  if(!data)return renderLogin();
  const saved={};document.querySelectorAll('input[id],textarea[id],select[id]').forEach(el=>saved[el.id]=el.value);
  const ae=document.activeElement,aeId=ae&&ae.id,aeVal=ae&&ae.value,mainEl=document.querySelector('main'),scrollTop=mainEl?mainEl.scrollTop:0;
- const titles={dashboard:'📊 Dispo Dashboard',karte:'🗺 Live-Karte',fahrer:'👨‍✈️ Fahrer',auftraege:'🚕 Aufträge',kalender:'📅 Kalender',kunden:'👥 Kunden',chat:'💬 Chat',abrechnung:'🧾 Abrechnung',unterschriften:'✍️ Unterschriften',dmrz:'🏥 DMRZ',verbindungen:'🔌 Verbindungen',ai:'🤖 AI & Live-Kommunikation'};
+ const titles={dashboard:'🌐 Next Generation Matrix',fahrten:'📅 Kalender-Fahrtenliste',karte:'🗺 Live Tracker 3D',strecken:'🧭 Strecken-Kontrolle',fahrer:'👨‍✈️ Fahrer',auftraege:'🚕 Aufträge',kalender:'📅 Kalender',kunden:'👥 Kunden',chat:'💬 Chat',abrechnung:'🧾 Abrechnung',unterschriften:'✍️ Unterschriften',dmrz:'🏥 DMRZ',verbindungen:'🔌 Verbindungen',ai:'🤖 AI & Live-Kommunikation'};
  let body='';
- if(view==='dashboard')body=kpis()+`<section class="panel"><div class="row" style="flex-wrap:wrap;gap:8px"><b class="grow">🔌 Alle Verbindungen</b><button class="btn" onclick="go('kalender')">📅 Kalender</button><button class="btn" onclick="go('kunden')">👥 Kunden</button><button class="btn" onclick="go('chat')">💬 Chat</button><button class="btn" onclick="go('abrechnung')">🧾 Abrechnung</button><button class="btn" onclick="go('unterschriften')">✍️ Unterschriften</button><button class="btn" onclick="go('dmrz')">🏥 DMRZ</button><button class="btn yellow" onclick="go('verbindungen')">🔌 Status</button></div></section>`+`<div class="grid"><div>${mapPanel()}<section class="panel"><h2>🚕 Aufträge</h2>${orderRows(12)}</section></div><div><section class="panel"><h2>👨‍✈️ Fahrer live</h2>${driverRows()}</section>${aiPanel()}</div></div>`;
+ if(view==='dashboard')body=matrixPanel()+kpis()+`<section class="panel"><div class="row" style="flex-wrap:wrap;gap:8px"><b class="grow">🔌 Alle Verbindungen</b><button class="btn" onclick="go('kalender')">📅 Kalender</button><button class="btn" onclick="go('kunden')">👥 Kunden</button><button class="btn" onclick="go('chat')">💬 Chat</button><button class="btn" onclick="go('abrechnung')">🧾 Abrechnung</button><button class="btn" onclick="go('unterschriften')">✍️ Unterschriften</button><button class="btn" onclick="go('dmrz')">🏥 DMRZ</button><button class="btn yellow" onclick="go('verbindungen')">🔌 Status</button></div></section>`+`<div class="grid"><div>${mapPanel()}<section class="panel"><h2>🚕 Aufträge</h2>${orderRows(12)}</section></div><div><section class="panel"><h2>👨‍✈️ Fahrer live</h2>${driverRows()}</section>${aiPanel()}</div></div>`;
+ else if(view==='fahrten')body=calendarTripsPanel();
+ else if(view==='strecken')body=trackPanel();
  else if(view==='karte')body=`<div class="grid"><div>${mapPanel()}</div><section class="panel"><h2>👨‍✈️ Fahrerliste</h2>${driverRows()}</section></div>`;
- else if(view==='fahrer')body=`<section class="panel"><h2>👨‍✈️ Alle Fahrer</h2>${driverRows()}</section>`;
+ else if(view==='fahrer')body=`<div class="grid"><section class="panel"><h2>👨‍✈️ Alle Fahrer · antippen zum Bearbeiten</h2>${driverRows()}</section><div>${driverEditPanel()}</div></div>`;
  else if(view==='auftraege')body=`<div class="grid"><section class="panel"><h2>🚕 Aufträge</h2>${orderRows(80)}</section><div>${orderForm()}</div></div>`;
- else if(view==='kalender')body=calendar()+`<section class="panel"><h2>🚕 Kommende Aufträge</h2>${orderRows(30)}</section>`;
+ else if(view==='kalender')body=calendarTripsPanel()+calendar()+`<section class="panel"><h2>🚕 Kommende Aufträge</h2>${orderRows(30)}</section>`;
  else if(view==='kunden')body=customersPanel();
  else if(view==='chat')body=`<div class="grid"><div>${chatPanel()}</div><div>${aiPanel()}</div></div>`;
  else if(view==='abrechnung')body=billingPanel();
@@ -202,7 +250,7 @@ function render(){
  else if(view==='ai')body=`<div class="grid"><div>${aiPanel()}</div><div>${orderForm()}</div></div>`;
  $('app').innerHTML=`<div class="shell"><aside class="side"><div class="brand">🚕 Taxi-Zentrum<small>Dispo Dashboard</small></div>
  ${Object.entries(titles).map(([k,v])=>`<button class="nav ${view===k?'on':''}" onclick="go('${k}')">${v}</button>`).join('')}
- <span class="sp"></span><a href="../">📱 Fahrer-App</a><a href="../../">🏢 TaxiPro Zentrale</a><button class="nav" onclick="logout()">Abmelden</button><div class="sync">Sync ${lastSync?fmt(lastSync):'–'} · ${esc(mode)} · v2.1.0</div></aside>
+ <span class="sp"></span><a href="../">📱 Fahrer-App</a><a href="../../">🏢 TaxiPro Zentrale</a><button class="nav" onclick="logout()">Abmelden</button><div class="sync">Sync ${lastSync?fmt(lastSync):'–'} · ${esc(mode)} · v3.0.0</div></aside>
  <main><div class="top"><div><h1>${titles[view]}</h1><p>Smartphone · Tablet · Desktop gleich · Live alle 15 Sekunden · ${navigator.onLine===false?'Offline':'Online'} · Sync ${lastSync?fmt(lastSync):'–'} · ${esc(mode)}</p></div><span class="sp"></span><button class="btn" onclick="load()">↻ Aktualisieren</button><button class="btn yellow" onclick="go('auftraege')">＋ Auftrag</button></div>
  ${notice?`<div class="notice">${esc(notice)}</div>`:''}${body}</main></div>`;
  Object.entries(saved).forEach(([id,v])=>{const el=$(id);if(el&&el.value!==v)el.value=v});
@@ -211,5 +259,5 @@ function render(){
  if(view==='dashboard'||view==='karte')setTimeout(initMap,30);
 }
 setInterval(()=>{if(pin&&data&&!document.hidden)load()},15000);
-document.addEventListener('keydown',e=>{if(!data||e.metaKey||e.ctrlKey||e.altKey)return;const tag=(document.activeElement||{}).tagName;if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;const views=['dashboard','karte','fahrer','auftraege','kalender','kunden','chat','abrechnung','unterschriften'];const i=Number(e.key)-1;if(views[i])go(views[i]);if(e.key==='/'){e.preventDefault();const inp=document.querySelector('.form input');if(inp)inp.focus()}});
+document.addEventListener('keydown',e=>{if(!data||e.metaKey||e.ctrlKey||e.altKey)return;const tag=(document.activeElement||{}).tagName;if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;const views=['dashboard','fahrten','karte','strecken','fahrer','auftraege','kalender','kunden','chat','abrechnung','unterschriften'];const i=Number(e.key)-1;if(views[i])go(views[i]);if(e.key==='/'){e.preventDefault();const inp=document.querySelector('.form input');if(inp)inp.focus()}});
 load();

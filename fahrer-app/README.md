@@ -72,7 +72,8 @@ Keine Kosten, kein Abo, keine Passwörter im Code. PINs werden nur gehasht im Sh
 
 - Repo ist öffentlich: niemals PINs, Passwörter, Einrichtungscode oder Kundendaten in GitHub schreiben.
 - Die Apps-Script-URL ist kein Passwort; Zugriff auf Daten geht nur mit gültiger Sitzung nach PIN-Login.
-- Live-Standort wird nicht als Verlauf gespeichert, nur aktuelle Position im Dienst.
+- Live-Standort nur im Dienst; GPS-Streckenpunkte nur während Schicht für Tages-/Monatskontrolle, Pause/Ende löscht Live-Position.
+- Google Kalender in Dispo nur lesen; Löschen/Ändern nur direkt im Kalender, Fahrer-Zuordnung separat.
 - Bilder liegen im Drive-Ordner des bereitstellenden Google-Kontos und werden nur an eingeloggte Berechtigte ausgeliefert.
 
 ## Grenzen ehrlich

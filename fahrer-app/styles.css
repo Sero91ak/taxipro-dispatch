@@ -144,3 +144,9 @@ main.wrap:has(.map-dashboard){max-width:1500px;padding-left:0;padding-right:0}
   .topin,.navin,main.wrap{max-width:1280px}
   main.wrap:has(.map-dashboard){max-width:1680px}
 }
+
+/* Matrix 3.0 iOS feel */
+button{-webkit-tap-highlight-color:transparent}button:active{transform:scale(.985)}
+.nav{background:color-mix(in srgb,var(--surface) 88%,transparent);backdrop-filter:blur(18px) saturate(1.4)}
+.top{background:color-mix(in srgb,var(--surface) 92%,transparent);backdrop-filter:blur(16px)}
+@media(max-width:760px){.btn{min-height:48px;border-radius:12px}.tiles button{min-height:56px}}
