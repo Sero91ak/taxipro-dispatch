@@ -8,11 +8,11 @@ let token = localStorage.getItem('taxi-token') || '';
 let boot = null, state = null, tab = 'start', selectedDriver = null, pin = '', setupStep = false, loginStep = 'drivers';
 let chatDriver = null, chatMode='dispo', scanEditor=null, pendingImage = null, calCursor = null, watchId = null, wakeLock = null, lastLocSent = 0, locStatus = 'aus';
 let busy = false, notice = '', error = '', lastSync = 0, backendVersion = '', formDrafts = {};
-let legacyMode=false, legacyPin=sessionStorage.getItem('taxi-legacy-pin')||'', legacyName=localStorage.getItem('taxi-legacy-name')||'';
+let legacyMode=false, lastReadKey='', groupSeenId=Number(localStorage.getItem('taxi-group-seen')||0), legacyPin=sessionStorage.getItem('taxi-legacy-pin')||'', legacyName=localStorage.getItem('taxi-legacy-name')||'';
 const LEGACY_DRIVERS=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,gender:'m',color:COLORS[i%COLORS.length],avatar:'car',pin:'gesetzt'}));
 function legacyStore(k,v){const key='taxi-legacy-'+k;if(v===undefined){try{return JSON.parse(localStorage.getItem(key)||'null')}catch(e){return null}}localStorage.setItem(key,JSON.stringify(v));return v}
 function legacyDrivers(){const ov=legacyStore('drivers')||{};return LEGACY_DRIVERS.map(d=>({...d,...(ov[d.id]||{})}))}
-function legacyState(){const drivers=legacyDrivers();const me=drivers.find(d=>d.name===legacyName)||drivers[0];const local=legacyStore('state')||{};return {me,drivers,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'2.0.0',apiVersion:2}}
+function legacyState(){const drivers=legacyDrivers();const me=drivers.find(d=>d.name===legacyName)||drivers[0];const local=legacyStore('state')||{};return {me,drivers,events:local.events||[],orders:local.orders||[],vacations:local.vacations||[],messages:local.messages||[],locations:local.locations||[],version:'2.1.0',apiVersion:2,legacy:true}}
 function saveLegacy(mut){const st=legacyState();mut(st);legacyStore('state',{events:st.events,orders:st.orders,vacations:st.vacations,messages:st.messages,locations:st.locations});return st}
 
 function requestId(){
@@ -42,7 +42,7 @@ async function api(action, args = {}) {
   if(!data||typeof data.ok!=='boolean') throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.');
   if(data.api==='API2' && !('result' in data)){
     legacyMode=true; backendVersion=data.version||'1.2'; lastSync=Date.now();
-    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'2.0.0',apiVersion:2};
+    if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'2.1.0',apiVersion:2,legacy:true};
     if(action==='login'){
       const d=LEGACY_DRIVERS.find(x=>x.id===Number(args.driverId));
       const r=await legacyFetch({action:'login',name:d?d.name:'',pin:args.pin});
@@ -99,15 +99,15 @@ function fmtDateTime(t){ return new Date(t).toLocaleString('de-DE',{day:'2-digit
 function fmtDurSec(ms){ const s=Math.max(0,Math.floor(ms/1000)); return Math.floor(s/3600)+':'+String(Math.floor(s%3600/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }
 function fmtDur(ms){ const m=Math.max(0,Math.floor(ms/60000)); return Math.floor(m/60)+' Std. '+String(m%60).padStart(2,'0')+' Min.'; }
 function statusOf(events, driverId){
-  const mine=events.filter(e=>e.driverId===driverId); const last=mine[mine.length-1];
+  const mine=events.filter(e=>e.driverId===driverId).sort((a,b)=>a.at-b.at); const last=mine[mine.length-1];
   if(!last||last.type==='end') return {key:'off',label:'Nicht im Dienst',since:last?last.at:null};
   if(last.type==='pause') return {key:'pause',label:'Pause',since:last.at};
   return {key:'work',label:'Im Dienst',since:last.at};
 }
 function workedMs(events, driverId, fromMs, now){
   let total=0, since=null;
-  for(const e of events.filter(x=>x.driverId===driverId)){
-    if(e.type==='start'||e.type==='resume') since=e.at;
+  for(const e of events.filter(x=>x.driverId===driverId).sort((a,b)=>a.at-b.at)){
+    if((e.type==='start'||e.type==='resume')&&!since) since=e.at;
     if((e.type==='pause'||e.type==='end')&&since){ total+=Math.max(0,e.at-Math.max(since,fromMs)); since=null; }
   }
   if(since) total+=Math.max(0,now-Math.max(since,fromMs));
@@ -137,7 +137,7 @@ async function loadAll(){
     render();
   }catch(e){ error=e.message; render(); }
 }
-async function refresh(){const oldOrders=state?state.orders.filter(o=>o.status==='offen').length:0,oldMsgs=state?state.messages.length:0; if(token){ state=validateState(await api('state',{token})); } boot=validateBootstrap(await api('bootstrap')); if(state&&'Notification' in window&&Notification.permission==='granted'&&(state.orders.filter(o=>o.status==='offen').length>oldOrders||state.messages.length>oldMsgs)){try{new Notification('Taxi-Zentrum',{body:'Neuer Auftrag oder neue Nachricht in der Fahrer App.'})}catch(e){}} render(); }
+async function refresh(){const oldOrders=state?state.orders.filter(o=>o.status==='offen').length:0,oldMsgs=state?state.messages.length:0; if(token){ state=validateState(await api('state',{token})); } boot=validateBootstrap(await api('bootstrap')); if(state&&'Notification' in window&&Notification.permission==='granted'&&(state.orders.filter(o=>o.status==='offen').length>oldOrders||state.messages.length>oldMsgs)){try{new Notification('Taxi-Zentrum',{body:'Neuer Auftrag oder neue Nachricht in der Fahrer App.'})}catch(e){}} if(scanEditor)return; const ae=document.activeElement; if(ae&&(ae.tagName==='TEXTAREA'||ae.tagName==='INPUT')&&ae.value)return; const sc=document.querySelector('main.wrap'); const top=sc?sc.scrollTop:0; render(); const sc2=document.querySelector('main.wrap'); if(sc2)sc2.scrollTop=top; }
 async function act(fn, okMsg){
   if(busy) return; busy=true; error=''; notice=''; render();
   try{ const r=await fn(); if(r&&r.ok===false) throw new Error(r.error||'Nicht möglich.'); if(okMsg) notice=okMsg; await refresh(); }
@@ -166,9 +166,9 @@ function renderLogin(){
   const drivers = boot ? boot.drivers : [];
   if(needsSetup && !selectedDriver) selectedDriver = (drivers.find(d=>d.isAdmin)||{}).id || null;
   const chosen = drivers.find(d=>d.id===selectedDriver);
-  const maxPin = needsSetup && !setupStep ? 8 : 6;
+  const maxPin = 8;
   const showDrivers = !needsSetup && (loginStep==='drivers' || !chosen);
-  const pinBlock = `<div class="pin-head">${chosen?avatar(chosen):''}<div><h2>${needsSetup?'Admin einrichten':esc(chosen?chosen.name:'PIN')}</h2><p>${needsSetup?(setupStep?'Eigene 6-stellige Admin-PIN wählen':'8-stelligen Einrichtungscode eingeben'):'PIN eingeben'}</p></div></div>
+  const pinBlock = `<div class="pin-head">${chosen?avatar(chosen):''}<div><h2>${needsSetup?'Admin einrichten':esc(chosen?chosen.name:'PIN')}</h2><p>${needsSetup?(setupStep?'Eigene Admin-PIN wählen (4–8 Ziffern)':'8-stelligen Einrichtungscode eingeben'):'PIN eingeben'}</p></div></div>
     <div class="pindots" aria-label="PIN">${pin?'●'.repeat(pin.length):'○ ○ ○ ○'}</div>
     <div class="pinpad">${[1,2,3,4,5,6,7,8,9].map(n=>`<button type="button" onclick="pinKey('${n}',${maxPin})">${n}</button>`).join('')}
       <button type="button" class="pin-side" onclick="pin='';render()">Löschen</button><button type="button" onclick="pinKey('0',${maxPin})">0</button>
@@ -194,7 +194,7 @@ window.submitPin = async function(){
       if(pin.length!==8) throw new Error('Einrichtungscode hat 8 Ziffern.');
       window._setupCode=pin; pin=''; setupStep=true;
     }else if(boot.needsSetup && setupStep){
-      if(pin.length!==6) throw new Error('Admin-PIN hat 6 Ziffern.');
+      if(pin.length<4||pin.length>8) throw new Error('Admin-PIN hat 4–8 Ziffern.');
       const r=await api('setupAdmin',{code:window._setupCode,pin});
       if(!r.ok) throw new Error(r.error);
       token=r.token; localStorage.setItem('taxi-token',token); pin=''; setupStep=false;
@@ -242,7 +242,7 @@ function renderNow(){
   document.title=appName+' · Taxi-Zentrum';
   const meta=document.querySelector('meta[name="apple-mobile-web-app-title"]'); if(meta) meta.content=appName;
   const unread=isAdmin?state.messages.filter(m=>m.direction==='an_dispo'&&!m.readByAdmin).length
-    :state.messages.filter(m=>(m.direction==='von_dispo'&&!m.readByDriver)||m.direction==='gruppe').length;
+    :state.messages.filter(m=>(m.direction==='von_dispo'&&!m.readByDriver)||(m.direction==='gruppe'&&Number(m.id)>groupSeenId&&Number(m.senderId)!==me.id)).length;
   const tabs=[['start','⌂ Start'],['karte','🗺 Karte'],['auftraege','🚕 Aufträge'],['kalender','🗓 Kalender'],['dispo','💬 Chat'],['admin','⚙ Admin'],['profil','👤 Profil']]
     .filter(t=>t[0]!=='admin'||isAdmin);
   let body='';
@@ -256,7 +256,7 @@ function renderNow(){
   $app.innerHTML=`<header class="top"><div class="topin"><img class="logo" src="../icon-192.png" alt="Taxi">
     <div><h1>${esc(appName)}</h1><div class="sub">${esc(me.name)} · ${esc(me.vehicle||'Taxi-Zentrum')}</div></div>
     <div class="spacer"></div><span class="conn ${navigator.onLine===false?'off':''}" title="${lastSync?'Zuletzt synchronisiert '+fmtTime(lastSync)+' Uhr':'Noch nicht synchronisiert'}">${navigator.onLine===false?'Offline':'Online'}</span><button class="btn ghost small" onclick="logout()">Abmelden</button></div></header>
-    <main class="wrap">${error?`<div class="error">${esc(error)}</div>`:''}${notice?`<div class="ok">${esc(notice)}</div>`:''}${body}</main>
+    <main class="wrap">${legacyMode?'<div class="error">⚠️ Backend-Update ausstehend: Schicht, Chat, Aufträge und Standort sind noch nicht für alle Geräte gemeinsam. Bitte Dispo informieren.</div>':''}${error?`<div class="error">${esc(error)}</div>`:''}${notice?`<div class="ok">${esc(notice)}</div>`:''}${body}</main>
     <nav class="nav"><div class="navin" style="grid-template-columns:repeat(${tabs.length},1fr)">
     ${tabs.map(t=>`<button class="${tab===t[0]?'on':''}" onclick="goTab('${t[0]}')">${t[1]}${t[0]==='dispo'&&unread?` <span class="badge">${unread}</span>`:''}</button>`).join('')}
     </div></nav>`;
@@ -274,7 +274,7 @@ function startTab(){
   const month=workedMs(state.events,me.id,monthStart,now);
   const todayEvents=state.events.filter(e=>e.driverId===me.id&&dayKey(e.at)===dayKey(now));
   const labels={start:'Schicht gestartet',pause:'Pause begonnen',resume:'Pause beendet',end:'Schicht beendet'};
-  const next=state.orders.filter(o=>['offen','angenommen','unterwegs','angekommen','aufgenommen'].includes(o.status)).slice(0,3);
+  const next=state.orders.filter(o=>['offen','angenommen','unterwegs','angekommen','aufgenommen'].includes(o.status)).sort((a,b)=>String(a.pickupAt||'9999').localeCompare(String(b.pickupAt||'9999'))).slice(0,3);
   return `<section class="card hero"><div class="sub">${esc(st.label)}${st.since?' seit '+fmtTime(st.since)+' Uhr':''}</div>
     <div class="bigtime" id="liveTimer">${fmtDurSec(today)}</div><div>Heute gearbeitet · Sekunden laufen live</div>
     <p>Live-Standort: <b>${st.key==='work'?esc(locStatus):'aus'}</b>${st.key==='work'?' · nur während der Schicht, App offen lassen':''}</p>
@@ -301,7 +301,7 @@ function orderCard(o){
   const badge=o.status==='offen'?'':['angenommen','unterwegs','angekommen','aufgenommen'].includes(o.status)?'green':'gray';
   const statusLabel={offen:'offen',angenommen:'angenommen',unterwegs:'unterwegs',angekommen:'angekommen',aufgenommen:'Kunde aufgenommen',erledigt:'erledigt',abgesagt:'abgesagt'}[o.status]||o.status;
   return `<article class="card"><div class="row between"><h3 style="margin:0">${esc(o.title)}</h3><span class="pill ${badge}">${esc(statusLabel)}</span></div>
-  <p class="muted">${driver?esc(driver.name):'Alle Fahrer'}${o.pickupAt?' · '+esc(fmtDateTime(new Date(o.pickupAt).getTime())):''}</p>
+  <p class="muted">${driver?esc(driver.name):'Alle Fahrer'}${o.pickupAt&&!isNaN(new Date(o.pickupAt))?' · '+esc(fmtDateTime(new Date(o.pickupAt).getTime())):''}</p>
   ${o.fromPlace||o.toPlace?`<p><b>${esc(o.fromPlace||'')}</b> → <b>${esc(o.toPlace||'')}</b></p>`:''}
   ${o.details?`<p>${esc(o.details)}</p>`:''}
   <div class="row" style="flex-wrap:wrap">
@@ -330,7 +330,7 @@ function ordersTab(){
   ${open.length?open.map(orderCard).join(''):'<section class="card">Keine offenen Aufträge.</section>'}
   ${done.length?`<h3>Erledigt / abgesagt</h3>${done.map(orderCard).join('')}`:''}`;
 }
-window.createOrder=()=>{clearDrafts(['oTitle','oDriver','oPickup','oFrom','oTo','oDetails']);return act(()=>api('orderCreate',{token,
+window.createOrder=()=>{if(!document.getElementById('oTitle').value.trim()){error='Bitte Titel/Kunde eintragen.';render();return}clearDrafts(['oTitle','oDriver','oPickup','oFrom','oTo','oDetails']);return act(()=>api('orderCreate',{token,
   driverId:document.getElementById('oDriver').value?Number(document.getElementById('oDriver').value):null,
   title:document.getElementById('oTitle').value,pickupAt:document.getElementById('oPickup').value,
   fromPlace:document.getElementById('oFrom').value,toPlace:document.getElementById('oTo').value,
@@ -372,7 +372,7 @@ function calendarTab(){
       ${state.me.isAdmin||v.driverId===state.me.id?`<button class="btn ghost small" onclick="decideVacation(${v.id},'loeschen')">Löschen</button>`:''}</div></section>`).join(''):'<section class="card">Keine Anträge.</section>'}`;
 }
 window.moveCal=d=>{calCursor.m+=d;if(calCursor.m<0){calCursor.m=11;calCursor.y--;}if(calCursor.m>11){calCursor.m=0;calCursor.y++;}render();};
-window.createVacation=()=>{clearDrafts(['vFrom','vTo','vKind','vNote']);return act(()=>api('vacationCreate',{token,fromDay:document.getElementById('vFrom').value,
+window.createVacation=()=>{const f=document.getElementById('vFrom').value,t=document.getElementById('vTo').value;if(!f||!t||t<f){error='Bitte Von/Bis prüfen.';render();return}clearDrafts(['vFrom','vTo','vKind','vNote']);return act(()=>api('vacationCreate',{token,fromDay:document.getElementById('vFrom').value,
   toDay:document.getElementById('vTo').value,kind:document.getElementById('vKind').value,note:document.getElementById('vNote').value}),'Antrag gesendet.');};
 window.decideVacation=(id,action)=>act(()=>api('vacationDecide',{token,id,action}),'Gespeichert.');
 function dispoTab(){
@@ -392,12 +392,13 @@ function chatView(target,group){
   const isAdmin=state.me.isAdmin===1;
   const partner=state.drivers.find(d=>d.id===target);
   const msgs=group?state.messages.filter(m=>m.direction==='gruppe'||Number(m.driverId)===0):state.messages.filter(m=>m.driverId===target&&m.direction!=='gruppe');
-  if(!group)setTimeout(()=>{api('messageRead',{token,driverId:isAdmin?target:undefined}).catch(()=>{});},300);
+  if(group){const mx=Math.max(0,...msgs.map(m=>Number(m.id)||0));if(mx>groupSeenId){groupSeenId=mx;localStorage.setItem('taxi-group-seen',String(mx))}}
+  const rk=(group?'g':target)+':'+msgs.length;if(!group&&rk!==lastReadKey){lastReadKey=rk;setTimeout(()=>{api('messageRead',{token,driverId:isAdmin?target:undefined}).catch(()=>{});},300);}
   return `${isAdmin&&!group?`<button class="btn ghost small" onclick="chatDriver=null;render()">‹ Fahrerliste</button>`:''}
   <h2>${group?'Gruppenchat · alle Fahrer + Admin':isAdmin?'Chat mit '+esc(partner?partner.name:''):'Nachricht an die Dispo'}</h2>
   <section class="card">${msgs.length?msgs.map(m=>{
     const mine=group?Number(m.senderId)===state.me.id||m.driverName===state.me.name:isAdmin?m.direction==='von_dispo':m.direction==='an_dispo';
-    return `<div class="msg ${mine?'mine':''}">${m.kind==='scan'?'<span class="pill">Dokument-Scan</span>':m.kind==='bild'?'<span class="pill gray">Bild</span>':''}${m.imageUrl?`<img src="${m.imageUrl}" alt="Gesendetes Bild">`:''}${group?'<b>'+esc(m.driverName||'Fahrer')+'</b><br>':''}${esc(m.text)}<div class="muted" style="font-size:12px;margin-top:5px">${fmtDateTime(m.createdAt)}</div></div>`;
+    return `<div class="msg ${mine?'mine':''}">${m.kind==='scan'?'<span class="pill">Dokument-Scan</span>':m.kind==='bild'?'<span class="pill gray">Bild</span>':''}${m.imageUrl&&/^(data:image\/|https:\/\/)/.test(m.imageUrl)?`<img src="${esc(m.imageUrl)}" alt="Gesendetes Bild">`:''}${group?'<b>'+esc(m.driverName||'Fahrer')+'</b><br>':''}${esc(m.text)}<div class="muted" style="font-size:12px;margin-top:5px">${fmtDateTime(m.createdAt)}</div></div>`;
   }).join(''):'<p class="muted">Noch keine Nachrichten.</p>'}
   ${pendingImage?`<div class="ok">Bild bereit: ${pendingImage.scan?'Dokument-Scan (gerade gezogen)':'Foto'}<br>${pendingImage.pdfUrl?`<a class="btn dark small" href="${pendingImage.pdfUrl}" download="dokument-scan.pdf">PDF herunterladen</a><br>`:''}<img src="${pendingImage.previewUrl}" style="max-width:100%;border-radius:14px;margin-top:8px"><br><button class="btn ghost small" onclick="pendingImage=null;render()">Bild verwerfen</button></div>`:''}
   <div class="grid" style="margin:12px 0">
@@ -427,7 +428,7 @@ function canvasImage(canvas,scan){return new Promise(resolve=>canvas.toBlob(asyn
 function detectCorners(img){const w=320,h=Math.max(1,Math.round(320*img.naturalHeight/img.naturalWidth));const c=document.createElement('canvas');c.width=w;c.height=h;const x=c.getContext('2d');x.drawImage(img,0,0,w,h);const d=x.getImageData(0,0,w,h).data;let pts=[];for(let j=0;j<h;j+=2)for(let i=0;i<w;i+=2){const p=(j*w+i)*4,g=(d[p]+d[p+1]+d[p+2])/3;if(g<185)pts.push([i/w,j/h]);}if(pts.length<80)return [[.06,.06],[.94,.06],[.94,.94],[.06,.94]];
  const pick=f=>pts.reduce((a,p)=>f(p)<f(a)?p:a,pts[0]);return [pick(p=>p[0]+p[1]),pick(p=>p[1]-p[0]),pick(p=>-(p[0]+p[1])),pick(p=>p[0]-p[1])].map(p=>[Math.min(.98,Math.max(.02,p[0])),Math.min(.98,Math.max(.02,p[1]))]);}
 function renderScanner(){const e=scanEditor;if(!e)return;$app.innerHTML=`<main class="scanner"><h2>Dokumentenscanner</h2><p>Ecken auf die Dokumentkanten ziehen. Dann gerade ziehen + Kontrast.</p><div class="scan-stage" id="scanStage"><img src="${e.img.src}"><svg viewBox="0 0 100 100" preserveAspectRatio="none"><polygon points="${e.corners.map(p=>p[0]*100+','+p[1]*100).join(' ')}"/></svg>${e.corners.map((p,i)=>`<button class="corner" style="left:${p[0]*100}%;top:${p[1]*100}%" data-corner="${i}" aria-label="Ecke ${i+1}"></button>`).join('')}</div><div class="grid"><button class="btn ghost" onclick="cancelScan()">Abbrechen</button><button class="btn" onclick="applyScan()">Gerade ziehen</button></div></main>`;
- document.querySelectorAll('.corner').forEach(b=>{b.onpointerdown=ev=>{b.setPointerCapture(ev.pointerId);const stage=document.getElementById('scanStage');const move=m=>{const r=stage.getBoundingClientRect();e.corners[+b.dataset.corner]=[Math.min(1,Math.max(0,(m.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(m.clientY-r.top)/r.height))];renderScanner();};b.onpointermove=move;b.onpointerup=()=>b.onpointermove=null;};});}
+ document.querySelectorAll('.corner').forEach(b=>{b.onpointerdown=ev=>{ev.preventDefault();b.setPointerCapture(ev.pointerId);const stage=document.getElementById('scanStage'),poly=stage.querySelector('polygon');const move=m=>{const r=stage.getBoundingClientRect();const i=+b.dataset.corner;e.corners[i]=[Math.min(1,Math.max(0,(m.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(m.clientY-r.top)/r.height))];b.style.left=e.corners[i][0]*100+'%';b.style.top=e.corners[i][1]*100+'%';poly.setAttribute('points',e.corners.map(p=>p[0]*100+','+p[1]*100).join(' '));};b.onpointermove=move;b.onpointerup=()=>b.onpointermove=null;b.onpointercancel=()=>b.onpointermove=null;};});}
 window.cancelScan=()=>{scanEditor=null;render();};
 window.applyScan=async function(){const e=scanEditor,img=e.img,W=1240,H=1754,out=document.createElement('canvas');out.width=W;out.height=H;const ctx=out.getContext('2d'),src=document.createElement('canvas');src.width=img.naturalWidth;src.height=img.naturalHeight;src.getContext('2d').drawImage(img,0,0);const sd=src.getContext('2d').getImageData(0,0,src.width,src.height),od=ctx.createImageData(W,H),cs=e.corners.map(p=>[p[0]*(src.width-1),p[1]*(src.height-1)]);
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const u=x/(W-1),v=y/(H-1),top=[cs[0][0]+(cs[1][0]-cs[0][0])*u,cs[0][1]+(cs[1][1]-cs[0][1])*u],bot=[cs[3][0]+(cs[2][0]-cs[3][0])*u,cs[3][1]+(cs[2][1]-cs[3][1])*u],sx=Math.round(top[0]+(bot[0]-top[0])*v),sy=Math.round(top[1]+(bot[1]-top[1])*v),si=(sy*src.width+sx)*4,oi=(y*W+x)*4;for(let k=0;k<3;k++){let val=sd.data[si+k];val=Math.max(0,Math.min(255,(val-128)*1.28+138));od.data[oi+k]=val;}od.data[oi+3]=255;}
@@ -435,6 +436,7 @@ window.applyScan=async function(){const e=scanEditor,img=e.img,W=1240,H=1754,out
 function makePdfUrl(canvas){const jpeg=canvas.toDataURL('image/jpeg',0.88).split(',')[1],bin=atob(jpeg);let stream='';for(let i=0;i<bin.length;i++)stream+=bin[i];const objs=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [3 0 R] /Count 1 >>','<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>','<< /Type /XObject /Subtype /Image /Width '+canvas.width+' /Height '+canvas.height+' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '+bin.length+' >>\nstream\n'+stream+'\nendstream','<< /Length 44 >>\nstream\nq 595 0 0 842 0 0 cm /Im1 Do Q\nendstream'];let pdf='%PDF-1.4\n',off=[];objs.forEach((o,i)=>{off[i]=pdf.length;pdf+=(i+1)+' 0 obj\n'+o+'\nendobj\n'});const xref=pdf.length;pdf+='xref\n0 6\n0000000000 65535 f \n'+off.map(o=>String(o).padStart(10,'0')+' 00000 n ').join('\n')+'\ntrailer << /Size 6 /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF';const bytes=new Uint8Array(pdf.length);for(let i=0;i<pdf.length;i++)bytes[i]=pdf.charCodeAt(i)&255;return URL.createObjectURL(new Blob([bytes],{type:'application/pdf'}));}
 window.sendMessage=function(){
   const text=document.getElementById('msgText').value;
+  if(!text.trim()&&!pendingImage){error='Bitte Text schreiben oder Bild wählen.';render();return}
   const image=pendingImage?{dataBase64:pendingImage.dataBase64,mimeType:pendingImage.mimeType}:undefined;
   const scan=!!(pendingImage&&pendingImage.scan);
   const driverId=state.me.isAdmin?chatDriver:undefined; const group=chatMode==='gruppe';
@@ -567,7 +569,7 @@ async function initLiveMap(){
   try{
     await loadMapAssets();
     if(mapHandle&&mapHandle.destroy)mapHandle.destroy();
-    const center=mapCenterOverride||places.find(p=>p.driverId===mapSelected)||places[0]||TRAFFIC_HOME;
+    const center=mapCenterOverride||(mapFollow?(places.find(p=>p.driverId===mapSelected)||places.find(p=>p.driverId===state.me.id)||places[0]):null)||TRAFFIC_HOME;
     mapHandle=MapHelpers.mountMap(el,{places,center:{lat:center.lat,lng:center.lng},zoom:mapZoom,baseStyle:'light',overlays:trafficOverlays(),
       tooltip:feature=>feature.properties.title||'Verkehrsmeldung',
       marker:(place,index,selected)=>`<div class="taxi-marker ${selected?'sel':''}">🚕<span>${esc((state.drivers.find(d=>d.id===place.driverId)||{}).name||'')}</span></div>`,
@@ -617,10 +619,10 @@ function driverForm(d){
   <button class="btn" style="width:100%;margin-top:14px" onclick="saveDriver()">Speichern</button>`;
 }
 window.editDriver=id=>{const d=state.drivers.find(x=>x.id===id);document.getElementById('driverForm').innerHTML=driverForm(d);document.getElementById('driverForm').scrollIntoView({behavior:'smooth'});};
-window.saveDriver=()=>act(()=>api('driverSave',{token,id:document.getElementById('dId').value?Number(document.getElementById('dId').value):null,
+window.saveDriver=()=>{const nm=document.getElementById('dName').value.trim(),pn=document.getElementById('dPin').value.trim();if(!nm){error='Name fehlt.';render();return}if(pn&&!/^\d{4,8}$/.test(pn)){error='PIN 4–8 Ziffern.';render();return}return act(()=>api('driverSave',{token,id:document.getElementById('dId').value?Number(document.getElementById('dId').value):null,
   name:document.getElementById('dName').value,vehicle:document.getElementById('dVehicle').value||(document.getElementById('dVehicleNumber').value?'Wagen '+document.getElementById('dVehicleNumber').value:''),vehicleNumber:document.getElementById('dVehicleNumber').value?Number(document.getElementById('dVehicleNumber').value):null,color:document.getElementById('dColor').value,avatar:document.getElementById('dAvatar').value,blitzer:Number(document.getElementById('dBlitzer').value),
   gender:document.getElementById('dGender').value,pin:document.getElementById('dPin').value,
-  active:Number(document.getElementById('dActive').value),isAdmin:0}),'Fahrer gespeichert.');
+  active:Number(document.getElementById('dActive').value),isAdmin:0}),'Fahrer gespeichert.');};
 window.exportCsv=async function(){
   try{ const r=await api('exportCsv',{token,month:document.getElementById('exportMonth').value});
     const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([r.csv],{type:'text/csv;charset=utf-8'}));a.download=r.filename;a.click();
@@ -646,9 +648,7 @@ window.saveAvatar=avatar=>act(()=>api('profileUpdate',{token,color:state.me.colo
 window.checkUpdate=async function(){
   notice='Update-Prüfung läuft …'; render();
   try{
-    document.addEventListener('gesturestart',e=>e.preventDefault());
-document.addEventListener('dblclick',e=>e.preventDefault());
-if('serviceWorker' in navigator){ const reg=await navigator.serviceWorker.getRegistration(); if(reg) await reg.update(); }
+if('serviceWorker' in navigator){ const reg=await navigator.serviceWorker.getRegistration(); if(reg){await reg.update(); if(reg.waiting)location.reload();} }
     notice='App ist aktuell oder lädt die neue Version im Hintergrund.';
   }catch(e){ error='Update-Prüfung nicht möglich. Internet prüfen.'; }
   render();
@@ -666,7 +666,7 @@ function startLocation(){
     if(now-lastLocSent<15000) return; lastLocSent=now;
     api('locationUpdate',{token,lat:pos.coords.latitude,lng:pos.coords.longitude,
       accuracy:pos.coords.accuracy||0,speed:pos.coords.speed,heading:pos.coords.heading}).catch(()=>{});
-  },()=>{locStatus='nicht erlaubt – Standort in den Handy-Einstellungen erlauben';render();},
+  },()=>{const m='nicht erlaubt – Standort in den Handy-Einstellungen erlauben';if(locStatus!==m){locStatus=m;render();}},
   {enableHighAccuracy:true,maximumAge:10000,timeout:20000});
   if(navigator.wakeLock) navigator.wakeLock.request('screen').then(w=>wakeLock=w).catch(()=>{});
 }

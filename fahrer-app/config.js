@@ -3,6 +3,6 @@
 // Keine Passwörter, keine PINs, keine Schlüssel in diese Datei.
 window.TAXI_APP_CONFIG = {
   API_URL: "https://script.google.com/macros/s/AKfycbybGGW8FR5JnO0Pz6rZ8ddd6d2AaOWgltEKt3CWUE2u56DwAPDwGkUYFMDOac6QKdUw/exec",
-  VERSION: "2.0.1",
+  VERSION: "2.1.0",
   API_VERSION: 2
 };

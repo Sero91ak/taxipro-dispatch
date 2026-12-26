@@ -6,7 +6,7 @@
  * Der Einrichtungscode steht nur im Ausführungsprotokoll und in Script Properties.
  */
 const TZ = 'Europe/Berlin';
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 const API_VERSION = 2;
 const SEED = [
   [1,'Serhat','Dispo / Admin','m','#111111','crown','',1,1,0],
@@ -48,7 +48,24 @@ function setup() {
     ss = SpreadsheetApp.create('Taxi Fahrer App – Datenbank');
     props.setProperty('SHEET_ID', ss.getId());
   }
-  Object.keys(TABLES).forEach(function(name){ ensureSheet_(ss, name, TABLES[name]); });
+  // Migration: alte Legacy-Blätter mit fremdem Schema nicht vermischen.
+  // Sie bleiben als *_legacy_backup erhalten, neue Tabellen werden sauber angelegt.
+  Object.keys(TABLES).forEach(function(name){
+    const old = ss.getSheetByName(name);
+    if (old && old.getLastRow() > 0) {
+      const head = old.getRange(1,1,1,Math.max(old.getLastColumn(),1)).getValues()[0].map(function(h){ return String(h||'').trim(); });
+      const required = TABLES[name].slice(0, Math.min(3, TABLES[name].length));
+      const compatible = required.every(function(h){ return head.indexOf(h) >= 0; });
+      if (!compatible) {
+        let backup = name + '_legacy_backup';
+        let n = 2;
+        while (ss.getSheetByName(backup)) backup = name + '_legacy_backup_' + (n++);
+        old.setName(backup);
+        Logger.log('Legacy-Blatt gesichert als ' + backup + ' (PINs/Daten daraus werden nicht geraten übernommen).');
+      }
+    }
+    ensureSheet_(ss, name, TABLES[name]);
+  });
   const drivers = sheet_('Fahrer');
   const existingIds = {};
   drivers_().forEach(function(d){ existingIds[Number(d.id)] = true; });
@@ -233,10 +250,24 @@ function hashPin_(pin) {
   const salt = Utilities.getUuid();
   return salt + ':' + hash_(salt + ':' + pin);
 }
+function sha256Hex_(s) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8)
+    .map(function(b){ return ('0' + (b & 255).toString(16)).slice(-2); }).join('');
+}
 function checkPin_(stored, pin) {
-  if (!stored || String(stored).indexOf(':') < 0) return false;
-  const parts = String(stored).split(':');
-  return hash_(parts[0] + ':' + pin) === parts[1];
+  stored = String(stored || ''); pin = String(pin || '');
+  if (!stored) return false;
+  if (stored.indexOf(':') >= 0) {
+    const parts = stored.split(':');
+    return hash_(parts[0] + ':' + pin) === parts[1];
+  }
+  // Legacy-Formate erkennen und beim Login auf Salt-Hash upgraden.
+  return stored === hash_(pin) || stored.toLowerCase() === sha256Hex_(pin) ||
+    stored === hash_('taxi:' + pin) || stored.toLowerCase() === sha256Hex_('taxi:' + pin);
+}
+function pinHashKnown_(stored) {
+  stored = String(stored || '');
+  return /^[^:]+:[A-Za-z0-9_-]{20,}$/.test(stored) || /^[a-f0-9]{64}$/i.test(stored) || /^[A-Za-z0-9_-]{40,}$/.test(stored);
 }
 
 function pinProblem_(pin, exceptDriverId) {
@@ -317,13 +348,13 @@ const ACTIONS = {
   },
   bootstrap: function() {
     const all = drivers_().filter(function(d){ return Number(d.active) === 1; });
-    const needsSetup = !all.some(function(d){ return isSerhat_(d) && d.pinHash; });
+    const needsSetup = !all.some(function(d){ return isSerhat_(d) && pinHashKnown_(d.pinHash); });
     return {drivers:all.map(function(d){ return publicDriver_(d,false); }),
       needsSetup:needsSetup, canSetup:needsSetup, version:APP_VERSION, apiVersion:API_VERSION, serverTime:Date.now()};
   },
   setupAdmin: function(args) {
     const code = String(args.code||''), pin = String(args.pin||'');
-    if (!/^\d{8}$/.test(code) || !/^\d{6}$/.test(pin)) return {ok:false, token:null, error:'Code 8 Ziffern, PIN 6 Ziffern.'};
+    if (!/^\d{8}$/.test(code) || !/^\d{4,8}$/.test(pin)) return {ok:false, token:null, error:'Code 8 Ziffern, PIN 4–8 Ziffern.'};
     var pp = pinProblem_(pin, 1); if (pp) return {ok:false, token:null, error:pp};
     const att = attempt_(0);
     if (att && Number(att.lockedUntil) > Date.now()) return {ok:false, token:null, error:'Zu viele Fehlversuche. Bitte 15 Minuten warten.'};
@@ -335,7 +366,7 @@ const ACTIONS = {
     clearFails_(0);
     const admin = drivers_().filter(isSerhat_)[0];
     if (!admin) return {ok:false, token:null, error:'Kein Admin vorhanden.'};
-    if (admin.pinHash) return {ok:false, token:null, error:'Admin-PIN ist bereits gesetzt. Bitte einloggen.'};
+    if (pinHashKnown_(admin.pinHash)) return {ok:false, token:null, error:'Admin-PIN ist bereits gesetzt. Bitte einloggen.'};
     updateRow_('Fahrer', admin._row, {pinHash:hashPin_(pin)});
     PropertiesService.getScriptProperties().deleteProperty('SETUP_CODE_HASH');
     return {ok:true, token:makeSession_(admin.id), error:null};
@@ -351,6 +382,7 @@ const ACTIONS = {
       return {ok:false, token:null, error:locked?'Zu viele Fehlversuche. Bitte 15 Minuten warten.':'PIN falsch. Bitte prüfen oder Dispo fragen.'};
     }
     clearFails_(d.id);
+    if (String(d.pinHash).indexOf(':') < 0) updateRow_('Fahrer', d._row, {pinHash:hashPin_(String(args.pin||'').trim())});
     return {ok:true, token:makeSession_(d.id), error:null};
   },
   logout: function(args) {
@@ -382,7 +414,7 @@ const ACTIONS = {
     return {
       version:APP_VERSION, apiVersion:API_VERSION, serverTime:Date.now(),
       me:publicDriver_(me,true),
-      drivers:all.map(function(d){ return publicDriver_(d,true); }),
+      drivers:all.map(function(d){ return publicDriver_(d, isAdmin || Number(d.id)===Number(me.id)); }),
       events:events,
       vacations:rows_('Urlaub').filter(function(v){ return isAdmin || Number(v.driverId)===Number(me.id) || v.status==='genehmigt'; })
         .sort(function(a,b){ return Number(b.createdAt)-Number(a.createdAt); })
@@ -395,8 +427,8 @@ const ACTIONS = {
           status:String(o.status), createdAt:Number(o.createdAt)}; }),
       messages:rows_('Nachrichten').filter(function(m){ return isAdmin || Number(m.driverId)===Number(me.id) || String(m.direction)==='gruppe' || Number(m.driverId)===0; })
         .sort(function(a,b){ return Number(a.createdAt)-Number(b.createdAt); }).slice(-300)
-        .map(function(m){ return {id:Number(m.id), driverId:Number(m.driverId), driverName:nameOf(m.driverId),
-          direction:String(m.direction), senderId:m.senderId===''?null:Number(m.senderId), kind:String(m.kind || (m.imageFileId ? 'bild' : 'text')), text:String(m.text||''), imageUrl:imageData_(m.imageFileId),
+        .map(function(m, idx, arr){ return {id:Number(m.id), driverId:Number(m.driverId), driverName:nameOf(m.driverId),
+          direction:String(m.direction), senderId:m.senderId===''?null:Number(m.senderId), kind:String(m.kind || (m.imageFileId ? 'bild' : 'text')), text:String(m.text||''), imageUrl:idx >= arr.length-60 ? imageData_(m.imageFileId) : null,
           readByAdmin:Number(m.readByAdmin)||0, readByDriver:Number(m.readByDriver)||0, createdAt:Number(m.createdAt)}; }),
       locations:locations
     };
@@ -431,6 +463,8 @@ const ACTIONS = {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(args.fromDay) || !/^\d{4}-\d{2}-\d{2}$/.test(args.toDay)) return {ok:false,error:'Datum prüfen.'};
     if (args.toDay < args.fromDay) return {ok:false,error:'Bis-Datum liegt vor Von-Datum.'};
     if (['urlaub','ferien','krank','frei'].indexOf(args.kind)<0) return {ok:false,error:'Art prüfen.'};
+    const overlap = rows_('Urlaub').some(function(v){ return Number(v.driverId)===Number(me.id) && v.status!=='abgelehnt' && isoDay_(v.fromDay) <= args.toDay && isoDay_(v.toDay) >= args.fromDay; });
+    if (overlap) return {ok:false,error:'Für diesen Zeitraum gibt es schon einen Antrag.'};
     append_('Urlaub', {driverId:Number(me.id), fromDay:args.fromDay, toDay:args.toDay, kind:args.kind,
       status:Number(me.isAdmin)===1?'genehmigt':'beantragt', note:String(args.note||'').slice(0,300), createdAt:Date.now()});
     return {ok:true,error:null};
@@ -452,6 +486,11 @@ const ACTIONS = {
   orderCreate: function(args) {
     authAdmin_(args.token);
     if (!String(args.title||'').trim()) throw new Error('Titel fehlt.');
+    if (args.driverId != null && args.driverId !== '') {
+      const drv = drivers_().filter(function(d){ return Number(d.id)===Number(args.driverId); })[0];
+      if (!drv || Number(drv.active)!==1) throw new Error('Fahrer nicht aktiv oder nicht gefunden.');
+    }
+    if (args.pickupAt && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(String(args.pickupAt))) throw new Error('Abholzeit prüfen.');
     append_('Auftraege', {driverId:args.driverId==null?'':Number(args.driverId), title:String(args.title).slice(0,160),
       details:String(args.details||'').slice(0,600), pickupAt:String(args.pickupAt||''), fromPlace:String(args.fromPlace||'').slice(0,200),
       toPlace:String(args.toPlace||'').slice(0,200), status:'offen', createdAt:Date.now()});
@@ -546,13 +585,25 @@ const ACTIONS = {
       customers:clean('Kunden'), billing:clean('Abrechnung'), signatures:clean('Unterschriften'), dmrz:clean('DMRZ')};
   },
   customerSave: function(args) { authAdmin_(args.token); if(!String(args.name||'').trim()) throw new Error('Name fehlt.');
+    const dupC = rows_('Kunden').some(function(r){ return String(r.name).trim().toLowerCase()===String(args.name).trim().toLowerCase() && String(r.area||'').trim().toLowerCase()===String(args.area||'').trim().toLowerCase(); });
+    if (dupC) return {ok:false,error:'Kunde mit diesem Bereich existiert schon (keine Dublette).'};
     append_('Kunden',{name:String(args.name).slice(0,100),address:String(args.address||'').slice(0,200),phone:String(args.phone||'').slice(0,40),type:String(args.type||'').slice(0,40),area:String(args.area||'').slice(0,80),note:String(args.note||'').slice(0,300),updatedAt:Date.now()}); return {ok:true}; },
   billingSave: function(args) { authAdmin_(args.token); if(!String(args.customer||'').trim()) throw new Error('Kunde fehlt.');
+    const dupB = rows_('Abrechnung').some(function(r){ return String(r.customer).trim().toLowerCase()===String(args.customer).trim().toLowerCase() && String(r.area||'')===String(args.area||'') && String(r.month||'')===String(args.month||'') && String(r.amount||'')===String(args.amount||''); });
+    if (dupB) return {ok:false,error:'Diese Abrechnung existiert schon (keine Doppelabrechnung).'};
     append_('Abrechnung',{customer:String(args.customer).slice(0,100),area:String(args.area||'').slice(0,80),month:String(args.month||'').slice(0,20),amount:String(args.amount||'').slice(0,30),status:String(args.status||'offen').slice(0,40),note:String(args.note||'').slice(0,300),updatedAt:Date.now()}); return {ok:true}; },
   signatureSave: function(args) { authAdmin_(args.token); if(!String(args.customer||'').trim()) throw new Error('Kunde fehlt.');
     append_('Unterschriften',{customer:String(args.customer).slice(0,100),month:String(args.month||'').slice(0,20),status:String(args.status||'offen').slice(0,40),link:String(args.link||'').slice(0,500),note:String(args.note||'').slice(0,300),updatedAt:Date.now()}); return {ok:true}; },
   dmrzSave: function(args) { authAdmin_(args.token); if(!String(args.invoice||'').trim()) throw new Error('Rechnung fehlt.');
+    const dupD = rows_('DMRZ').some(function(r){ return String(r.invoice).trim()===String(args.invoice).trim(); });
+    if (dupD) return {ok:false,error:'Diese Rechnung/Korrektur existiert schon (kein Betrag doppelt).'};
     append_('DMRZ',{invoice:String(args.invoice).slice(0,60),original:String(args.original||'').slice(0,60),amount:String(args.amount||'').slice(0,30),status:String(args.status||'offen').slice(0,60),note:String(args.note||'').slice(0,400),updatedAt:Date.now()}); return {ok:true}; },
+  recordDelete: function(args) { authAdmin_(args.token);
+    const tables = {Kunden:1,Abrechnung:1,Unterschriften:1,DMRZ:1};
+    if (!tables[args.table]) throw new Error('Bereich ungültig.');
+    const row = rows_(args.table).filter(function(r){ return Number(r.id)===Number(args.id); })[0];
+    if (!row) return {ok:false,error:'Eintrag nicht gefunden.'};
+    deleteRow_(args.table, row._row); return {ok:true}; },
   exportCsv: function(args) {
     const me = auth_(args.token);
     const month = String(args.month||'');

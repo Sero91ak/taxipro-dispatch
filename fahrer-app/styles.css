@@ -128,3 +128,19 @@ main.wrap:has(.map-dashboard){max-width:1500px;padding-left:0;padding-right:0}
 .traffic-item span:last-child{display:grid;gap:2px;min-width:0}.traffic-item small{color:var(--dim);line-height:1.35}
 .traffic-ico{font-size:19px;flex:0 0 auto}.traffic-source{font-size:11px;color:var(--dim);padding:8px 14px 12px;margin:0}
 @media(max-width:900px){.traffic-list{max-height:none;overflow:visible}}
+
+/* Next Ultra 2.1 — Tablet/Desktop gleich stark wie Smartphone */
+@media(min-width:761px){
+  .topin,.navin{max-width:1100px}
+  main.wrap{max-width:1100px;padding-left:24px;padding-right:24px}
+  .hero{margin:0 -24px;padding:22px 24px}
+  .tiles{margin:0 -24px}
+  .drivergrid{display:grid;grid-template-columns:1fr 1fr;column-gap:28px}
+  .auth-screen{max-width:760px}
+  .pinpad{max-width:520px;margin:0 auto;width:100%}
+  .bigtime{font-size:56px}
+}
+@media(min-width:1200px){
+  .topin,.navin,main.wrap{max-width:1280px}
+  main.wrap:has(.map-dashboard){max-width:1680px}
+}
