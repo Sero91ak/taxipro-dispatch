@@ -4,7 +4,7 @@ const API=(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.API_URL)||'';
 const ROSTER=[['Serhat','Admin / Dispo',1],['Ilker','Wagen 1',0],['Faiz','Wagen 2',0],['Monika','Wagen 3',0],['Anna','Wagen 4',0],['Robert','Wagen 5',0],['Rifat','Wagen 5',0],['Ala','Wagen 6',0],['Necati Akbas','Wagen 7',0],['Georg','Wagen 8',0],['Mohammed','Wagen 9 · KTS/RE',0]].map((d,i)=>({id:i+1,name:d[0],vehicle:d[1],isAdmin:d[2],active:1,color:['#f2b705','#2563eb','#db2777','#7c3aed','#059669','#0891b2','#ea580c','#65a30d','#111827','#b42318','#0f766e'][i]}));
 let overview=null, query='', chatTarget='gruppe';
 let pin=sessionStorage.getItem('dispo-pin')||'', token=sessionStorage.getItem('dispo-token')||'', mode='', view='dashboard', data=null, raw=null, error='', notice='', lastSync=0, mapHandle=null, traffic=[], calOffset=0, aiLog=[{from:'ai',text:'Bereit. Beispiel: „Auftrag Ilker 14:30 Meckenheim nach Bonn Dialyse“ oder „Wer ist im Dienst?“'}];
-async function post(payload){const r=await fetch(API,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload),cache:'no-store',redirect:'follow'});const t=await r.text();try{return JSON.parse(t)}catch(e){throw new Error('Backend-Antwort nicht lesbar.')}}
+async function post(payload){let lastErr=null;for(let attempt=0;attempt<2;attempt++){try{const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),25000);let r;try{r=await fetch(API,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload),cache:'no-store',redirect:'follow',signal:ctrl.signal})}finally{clearTimeout(timer)}const t=await r.text();try{return JSON.parse(t)}catch(e){throw new Error('Backend-Antwort nicht lesbar. Bitte erneut versuchen.')}}catch(e){lastErr=e;if(attempt===0)await new Promise(res=>setTimeout(res,800))}}throw new Error(lastErr&&lastErr.name==='AbortError'?'Server antwortet langsam. Bitte erneut auf „Dashboard öffnen“ tippen.':'Verbindung zum Server nicht möglich. Internet prüfen und erneut versuchen.')}
 function arr(x){return Array.isArray(x)?x:[]}
 function pick(o,keys){for(const k of keys)if(o&&arr(o[k]).length)return o[k];return []}
 function deepArrays(o,out={},seen=new Set()){if(!o||typeof o!=='object'||seen.has(o))return out;seen.add(o);for(const[k,v]of Object.entries(o)){if(Array.isArray(v)){(out[k.toLowerCase()]??=[]).push(...v)}else if(v&&typeof v==='object')deepArrays(v,out,seen)}return out}
@@ -17,26 +17,47 @@ function normLegacy(r){
  return {me:drivers[0],drivers,events:shifts,orders,messages,locations,vacations:pick(a,['urlaub','vacations']),vehicles:pick(a,['fahrzeuge','vehicles']),blitzer:pick(a,['blitzer']),version:r.version||'Legacy'};
 }
 async function login(p){
- // Full API first via bootstrap driver list, then legacy Admin/Serhat.
- try{const b=await post({action:'bootstrap',args:{}});if(b&&b.result&&arr(b.result.drivers).length){const admin=b.result.drivers.find(d=>d.isAdmin)||b.result.drivers[0];const r=await post({action:'login',args:{driverId:admin.id,pin:p}});if(r.result&&r.result.ok&&r.result.token){token=r.result.token;mode='full';sessionStorage.setItem('dispo-token',token);return true}throw new Error((r.result&&r.result.error)||'PIN falsch.')}}catch(e){if(mode==='full')throw e}
- for(const name of ['Admin','Serhat']){const r=await post({action:'login',name,pin:p});if(r.ok){mode='legacy';raw=r;return true}}
- throw new Error('PIN falsch oder Backend nicht erreichbar.');
+ // Legacy-Backend (live 1.7) zuerst: Name Admin/Serhat + PIN.
+ // Danach Full-API (Backend 2.0) mit Fahrerliste + Token.
+ let legacyError='';
+ for(const name of ['Admin','Serhat']){
+  try{const r=await post({action:'login',name,pin:p});
+   if(r&&r.ok){mode='legacy';raw=r;sessionStorage.setItem('dispo-mode','legacy');return true}
+   if(r&&r.error)legacyError=String(r.error);
+  }catch(e){legacyError=e.message}
+ }
+ try{const b=await post({action:'bootstrap',args:{}});
+  if(b&&b.result&&arr(b.result.drivers).length){
+   const admin=b.result.drivers.find(d=>d.isAdmin)||b.result.drivers[0];
+   const r=await post({action:'login',args:{driverId:admin.id,pin:p}});
+   if(r.result&&r.result.ok&&r.result.token){token=r.result.token;mode='full';sessionStorage.setItem('dispo-token',token);sessionStorage.setItem('dispo-mode','full');return true}
+   throw new Error((r.result&&r.result.error)||legacyError||'PIN falsch.');
+  }
+ }catch(e){if(e.message&&e.message!=='PIN falsch.')throw e;throw new Error(legacyError||e.message||'PIN falsch.')}
+ throw new Error(legacyError||'PIN falsch. Bitte Admin-PIN prüfen.');
 }
 async function load(){
  if(!pin)return renderLogin();
+ const wasLoggedIn=!!data;
  try{
   if(!mode)await login(pin);
   if(mode==='full'){const r=await post({action:'state',args:{token}});if(!r.ok||!r.result)throw new Error(r.error||'State fehlt');data=r.result;data.vehicles=data.vehicles||[];data.blitzer=data.blitzer||[];try{const ov=await post({action:'dispoOverview',args:{token}});overview=(ov&&ov.result&&ov.result.ok)?ov.result:null}catch(e){overview=null}}
-  else{let r=await post({action:'live',name:'Admin',pin});if(!r.ok)r=await post({action:'live',name:'Serhat',pin});raw=r;data=normLegacy(r);overview=null}
+  else if(raw&&raw.live){data=normLegacy(raw);overview=null;raw=null}
+  else{let r=await post({action:'live',name:'Admin',pin});if(!r.ok)r=await post({action:'live',name:'Serhat',pin});if(!r.ok)throw new Error(r.error||'Live-Daten nicht erreichbar.');raw=null;data=normLegacy(r);overview=null}
   lastSync=Date.now();error='';render();loadTraffic();
- }catch(e){error=e.message;pin='';sessionStorage.removeItem('dispo-pin');renderLogin()}
+ }catch(e){
+  // Nur echte PIN-Fehler beim ersten Login führen zurück zur Anmeldung.
+  // Refresh-/Render-Fehler werfen Serhat NICHT raus.
+  if(wasLoggedIn&&data){notice='⚠️ Aktualisierung fehlgeschlagen: '+e.message+' Letzter Stand bleibt sichtbar.';try{render()}catch(_){}return}
+  error=e.message;pin='';mode='';sessionStorage.removeItem('dispo-pin');sessionStorage.removeItem('dispo-mode');renderLogin()
+ }
 }
 function status(id){const ev=data.events.filter(e=>Number(e.driverId)===Number(id)).sort((a,b)=>a.at-b.at);const last=ev[ev.length-1];if(!last||last.type==='end')return['off','Nicht im Dienst'];if(last.type==='pause')return['pause','Pause'];return['work','Im Dienst']}
 function fmt(t){const d=new Date(t);return isNaN(d)?'–':d.toLocaleString('de-DE',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',timeZone:'Europe/Berlin'})}
 function driverName(id){const d=data.drivers.find(x=>Number(x.id)===Number(id));return d?d.name:'Offen'}
-function renderLogin(){$('app').innerHTML=`<main class="login"><div><h1>🚕 Dispo Dashboard</h1><p>Next Generation · Live-Karte · Fahrer · Aufträge · Kalender · AI-Kommunikation</p><div class="box"><h2>Admin-Anmeldung</h2><p>Nur Serhat / Dispo. Gleicher Linkbereich wie die Fahrer-App.</p><input id="pin" class="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="PIN" onkeydown="if(event.key==='Enter')doLogin()"><p class="err">${esc(error)}</p><button class="primary" onclick="doLogin()">Dashboard öffnen</button><p><a href="../">← Fahrer-App</a> · <a href="../../">TaxiPro Zentrale</a></p></div></div></main>`;setTimeout(()=>$('pin')&&$('pin').focus(),50)}
+function renderLogin(){$('app').innerHTML=`<main class="login"><div><h1>🚕 Dispo Dashboard</h1><p>Next Generation · Live-Karte · Fahrer · Aufträge · Kalender · AI-Kommunikation</p><div class="box"><h2>Admin-Anmeldung</h2><p>Nur Serhat / Dispo. Gleicher Linkbereich wie die Fahrer-App.</p><input id="pin" class="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off" autocapitalize="off" placeholder="Admin-PIN" onkeydown="if(event.key==='Enter')doLogin()"><p class="err">${esc(error)}</p><button class="primary" onclick="doLogin()">Dashboard öffnen</button><p><a href="../">← Fahrer-App</a> · <a href="../../">TaxiPro Zentrale</a></p></div></div></main>`;setTimeout(()=>$('pin')&&$('pin').focus(),50)}
 window.doLogin=async()=>{pin=$('pin').value.trim();sessionStorage.setItem('dispo-pin',pin);error='';$('app').innerHTML='<main class="login"><h1>🚕 Dispo Dashboard</h1><p>Live-Daten werden geladen …</p></main>';await load()};
-window.logout=()=>{pin='';token='';mode='';data=null;sessionStorage.removeItem('dispo-pin');sessionStorage.removeItem('dispo-token');renderLogin()};
+window.logout=()=>{pin='';token='';mode='';data=null;sessionStorage.removeItem('dispo-pin');sessionStorage.removeItem('dispo-token');sessionStorage.removeItem('dispo-mode');renderLogin()};
 window.go=v=>{view=v;render()};
 function kpis(){const work=data.drivers.filter(d=>!d.isAdmin&&status(d.id)[0]==='work').length,pause=data.drivers.filter(d=>status(d.id)[0]==='pause').length,open=data.orders.filter(o=>!['erledigt','gelöscht','loeschen'].includes(String(o.status).toLowerCase())).length;return`<section class="kpis">
 <div class="kpi"><b>${work}</b><span>🟢 Im Dienst</span></div><div class="kpi"><b>${pause}</b><span>⏸ Pause</span></div><div class="kpi"><b>${data.locations.length}</b><span>📍 Live-Standorte</span></div><div class="kpi"><b>${open}</b><span>🚕 Offene Aufträge</span></div><div class="kpi"><b>${traffic.length}</b><span>🚦 Verkehrsmeldungen</span></div></section>`}
@@ -79,7 +100,7 @@ window.aiSend=async e=>{e.preventDefault();const text=$('aiText').value.trim();i
  aiLog.push({from:'ai',text:'Verstanden. Für einen Auftrag bitte mit „Auftrag …“ beginnen, für Gruppe mit „Gruppe: …“.'});render();return false};
 async function sendChat(text,group){try{if(mode==='full'){const r=await post({action:'messageSend',args:{token,group,text,requestId:'req_'+Date.now()}});if(!r.ok)throw new Error(r.error)}else{const r=await post({action:'chat',name:'Admin',pin,text,gruppe:group?'Alle':'Zentrale'});if(r&&r.ok===false)throw new Error(r.error)}notice='✅ Nachricht gesendet.';await load()}catch(e){notice='⚠️ '+e.message;render()}}
 window.voice=()=>{const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR){notice='🎙 Sprache auf diesem Gerät nicht verfügbar. Bitte tippen.';render();return}const r=new SR();r.lang='de-DE';r.onresult=e=>{$('aiText').value=e.results[0][0].transcript};r.start()};
-async function loadTraffic(){try{const roads=['A61','A565','A59','A555','A560','A562'];const jobs=[];for(const road of roads)for(const svc of['warning','roadworks','closure'])jobs.push(fetch('https://verkehr.autobahn.de/o/autobahn/'+road+'/services/'+svc).then(r=>r.json()).then(d=>arr(d[svc]).map(x=>({road,svc,title:x.title,lat:Number(x.coordinate&&x.coordinate.lat),lng:Number(x.coordinate&&x.coordinate.long),geometry:x.geometry}))).catch(()=>[]));traffic=(await Promise.all(jobs)).flat().filter(x=>isFinite(x.lat)&&Math.hypot(x.lat-50.627,x.lng-7.022)<1.2);if(view==='dashboard'||view==='karte')render()}catch(e){}}
+async function loadTraffic(){try{const roads=['A61','A565','A59','A555','A560','A562'];const jobs=[];for(const road of roads)for(const svc of['warning','roadworks','closure'])jobs.push(fetch('https://verkehr.autobahn.de/o/autobahn/'+road+'/services/'+svc).then(r=>r.json()).then(d=>arr(d[svc]).map(x=>({road,svc,title:x.title,lat:Number(x.coordinate&&x.coordinate.lat),lng:Number(x.coordinate&&x.coordinate.long),geometry:x.geometry}))).catch(()=>[]));traffic=(await Promise.all(jobs)).flat().filter(x=>isFinite(x.lat)&&Math.hypot(x.lat-50.627,x.lng-7.022)<1.2);if(data&&pin&&(view==='dashboard'||view==='karte'))render()}catch(e){}}
 function initMap(){const el=$('map');if(!el||!window.MapHelpers)return;const places=data.locations.map(l=>({label:driverName(l.driverId),lat:l.lat,lng:l.lng,driverId:l.driverId}));
  const lines={type:'FeatureCollection',features:traffic.filter(x=>x.geometry&&x.geometry.type==='LineString').map(x=>({type:'Feature',geometry:x.geometry,properties:{kind:x.svc,title:x.title}}))};
  const points={type:'FeatureCollection',features:traffic.map(x=>({type:'Feature',geometry:{type:'Point',coordinates:[x.lng,x.lat]},properties:{kind:x.svc,title:x.title}}))};
@@ -173,7 +194,7 @@ function render(){
  else if(view==='ai')body=`<div class="grid"><div>${aiPanel()}</div><div>${orderForm()}</div></div>`;
  $('app').innerHTML=`<div class="shell"><aside class="side"><div class="brand">🚕 Taxi-Zentrum<small>Dispo Dashboard</small></div>
  ${Object.entries(titles).map(([k,v])=>`<button class="nav ${view===k?'on':''}" onclick="go('${k}')">${v}</button>`).join('')}
- <span class="sp"></span><a href="../">📱 Fahrer-App</a><a href="../../">🏢 TaxiPro Zentrale</a><button class="nav" onclick="logout()">Abmelden</button><div class="sync">Sync ${lastSync?fmt(lastSync):'–'} · ${esc(mode)} · v2.0.0</div></aside>
+ <span class="sp"></span><a href="../">📱 Fahrer-App</a><a href="../../">🏢 TaxiPro Zentrale</a><button class="nav" onclick="logout()">Abmelden</button><div class="sync">Sync ${lastSync?fmt(lastSync):'–'} · ${esc(mode)} · v2.0.1</div></aside>
  <main><div class="top"><div><h1>${titles[view]}</h1><p>Groß für PC & iPad · Live alle 15 Sekunden · gleicher Linkbereich</p></div><span class="sp"></span><button class="btn" onclick="load()">↻ Aktualisieren</button><button class="btn yellow" onclick="go('auftraege')">＋ Auftrag</button></div>
  ${notice?`<div class="notice">${esc(notice)}</div>`:''}${body}</main></div>`;
  if(view==='dashboard'||view==='karte')setTimeout(initMap,30);
