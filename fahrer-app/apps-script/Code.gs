@@ -6,7 +6,7 @@
  * Der Einrichtungscode steht nur im Ausführungsprotokoll und in Script Properties.
  */
 const TZ = 'Europe/Berlin';
-const APP_VERSION = '3.0.0';
+const APP_VERSION = '3.1.0';
 const API_VERSION = 2;
 const SEED = [
   [1,'Serhat','Dispo / Admin','m','#111111','crown','',1,1,0],
@@ -36,7 +36,9 @@ const TABLES = {
   Unterschriften:['id','customer','month','status','link','note','updatedAt','notifiedAt','readAt','driverId'],
   Streckenpunkte:['id','driverId','lat','lng','accuracy','speed','heading','at'],
   KalenderZuordnung:['id','eventId','driverId','status','note','updatedAt'],
-  DMRZ:['id','invoice','original','amount','status','note','updatedAt']
+  DMRZ:['id','invoice','original','amount','status','note','updatedAt'],
+  Aktivitaeten:['id','driverId','type','detail','at','atText'],
+  Freigaben:['id','driverId','location','notifications','battery','platform','note','at','atText']
 };
 
 function setup() {
@@ -379,10 +381,47 @@ function haversineM_(a,b,c,d){var R=6371000,x=(c-a)*Math.PI/180,y=(d-b)*Math.PI/
 function tripType_(title,color){var t=String(title||'').toUpperCase();if(String(color)==='11'||t.indexOf('KTS')>=0)return t.indexOf(' BF')>=0?'KTS BF':t.indexOf(' NB')>=0?'KTS NB':'KTS PRÜFEN';if(String(color)==='5'||/\b(RE|RSVG|BG)\b/.test(t))return 'RE';if(String(color)==='10'||/\bFP\b/.test(t))return 'FP';if(t.indexOf('PRIVAT')>=0)return 'Privat';return 'Barfahrt';}
 function berlinDay_(ms){return Utilities.formatDate(new Date(ms),TZ,'yyyy-MM-dd');}
 
+function logActivity_(driverId, type, detail) {
+  try {
+    const now = Date.now();
+    append_('Aktivitaeten', {driverId:Number(driverId), type:String(type).slice(0,40),
+      detail:String(detail || '').slice(0,200), at:now,
+      atText:Utilities.formatDate(new Date(now), TZ, 'dd.MM.yyyy HH:mm:ss')});
+  } catch (e) {}
+}
+function latestConsent_(driverId) {
+  const rows = rows_('Freigaben').filter(function(r){ return Number(r.driverId) === Number(driverId); })
+    .sort(function(a,b){ return Number(b.at)-Number(a.at); });
+  return rows[0] || null;
+}
+function consentOk_(driverId) {
+  const c = latestConsent_(driverId);
+  return !!(c && Number(c.location) === 1);
+}
+function workLive_(driverId, now) {
+  const ev = rows_('Schicht').filter(function(e){ return Number(e.driverId) === Number(driverId); })
+    .sort(function(a,b){ return Number(a.at)-Number(b.at); });
+  const last = ev[ev.length-1];
+  const status = !last ? 'off' : last.type === 'pause' ? 'pause' : last.type === 'end' ? 'off' : 'work';
+  const dayStart = new Date(berlinDay_(now) + 'T00:00:00').getTime();
+  let worked = 0, pauseMs = 0, since = null, pauseSince = null, shiftStart = null;
+  ev.forEach(function(e){
+    const at = Number(e.at);
+    if (e.type === 'start') { shiftStart = at; since = at; }
+    else if (e.type === 'pause') { if (since) worked += Math.max(0, Math.min(now, at) - Math.max(since, dayStart)); since = null; pauseSince = at; }
+    else if (e.type === 'resume') { if (pauseSince) pauseMs += Math.max(0, Math.min(now, at) - Math.max(pauseSince, dayStart)); pauseSince = null; since = at; }
+    else if (e.type === 'end') { if (since) worked += Math.max(0, Math.min(now, at) - Math.max(since, dayStart)); if (pauseSince) pauseMs += Math.max(0, Math.min(now, at) - Math.max(pauseSince, dayStart)); since = null; pauseSince = null; }
+  });
+  if (since) worked += Math.max(0, now - Math.max(since, dayStart));
+  if (pauseSince) pauseMs += Math.max(0, now - Math.max(pauseSince, dayStart));
+  return {driverId:Number(driverId), status:status, since:last ? Number(last.at) : null,
+    shiftStart:(status === 'off' ? null : shiftStart), todayWorkedMs:worked, todayPauseMs:pauseMs, serverTime:now};
+}
+
 const ACTIONS = {
   health: function() {
     return {ok:true, version:APP_VERSION, apiVersion:API_VERSION, serverTime:Date.now(),
-      capabilities:['bootstrap','login','shift','orders','calendar-readonly','calendar-assign','track-control','chat','scan','live-location','dispo-overview','customers','billing','signatures','signature-notifications','dmrz','sheets','drive']};
+      capabilities:['bootstrap','login','shift','orders','calendar-readonly','calendar-assign','track-control','chat','scan','live-location','live-activities','consent-flow','background-heartbeat','dispo-overview','customers','billing','signatures','signature-notifications','dmrz','sheets','drive']};
   },
   bootstrap: function() {
     const all = drivers_().filter(function(d){ return Number(d.active) === 1; });
@@ -420,13 +459,14 @@ const ACTIONS = {
       return {ok:false, token:null, error:locked?'Zu viele Fehlversuche. Bitte 15 Minuten warten.':'PIN falsch. Bitte prüfen oder Dispo fragen.'};
     }
     clearFails_(d.id);
+    logActivity_(d.id, 'login', 'Login erfolgreich');
     if (String(d.pinHash).indexOf(':') < 0) updateRow_('Fahrer', d._row, {pinHash:hashPin_(String(args.pin||'').trim())});
     return {ok:true, token:makeSession_(d.id), error:null};
   },
   logout: function(args) {
     const h = hash_(String(args.token||''));
     const rows = rows_('Sitzungen').filter(function(r){ return r.tokenHash === h; });
-    rows.forEach(function(r){ clearLocation_(r.driverId); });
+    rows.forEach(function(r){ logActivity_(r.driverId, 'logout', 'Abgemeldet'); clearLocation_(r.driverId); });
     rows.sort(function(a,b){ return b._row-a._row; }).forEach(function(r){ deleteRow_('Sitzungen', r._row); });
     return {ok:true};
   },
@@ -468,7 +508,19 @@ const ACTIONS = {
         .map(function(m, idx, arr){ return {id:Number(m.id), driverId:Number(m.driverId), driverName:nameOf(m.driverId),
           direction:String(m.direction), senderId:m.senderId===''?null:Number(m.senderId), kind:String(m.kind || (m.imageFileId ? 'bild' : 'text')), text:String(m.text||''), imageUrl:idx >= arr.length-60 ? imageData_(m.imageFileId) : null,
           readByAdmin:Number(m.readByAdmin)||0, readByDriver:Number(m.readByDriver)||0, createdAt:Number(m.createdAt)}; }),
-      locations:locations
+      locations:locations,
+      activities:rows_('Aktivitaeten').filter(function(a){ return isAdmin || Number(a.driverId)===Number(me.id); })
+        .sort(function(a,b){ return Number(b.at)-Number(a.at); }).slice(0,200)
+        .map(function(a){ return {id:Number(a.id), driverId:Number(a.driverId), driverName:nameOf(a.driverId),
+          type:String(a.type), detail:String(a.detail||''), at:Number(a.at)}; }),
+      consents:all.filter(function(d){ return isAdmin || Number(d.id)===Number(me.id); }).map(function(d){
+        const c = latestConsent_(d.id);
+        return {driverId:Number(d.id), driverName:String(d.name), granted:!!(c && Number(c.location)===1),
+          location:c?Number(c.location)||0:0, notifications:c?Number(c.notifications)||0:0,
+          battery:c?Number(c.battery)||0:0, platform:c?String(c.platform||''):'', at:c?Number(c.at):null};
+      }),
+      workLive:all.filter(function(d){ return isAdmin || Number(d.id)===Number(me.id); })
+        .map(function(d){ return workLive_(d.id, Date.now()); })
     };
   },
   shift: function(args) {
@@ -477,9 +529,12 @@ const ACTIONS = {
     const last = lastShiftType_(me.id);
     const valid = {start:['none','end'], pause:['start','resume'], resume:['pause'], end:['start','resume','pause']};
     if (!valid[type] || valid[type].indexOf(last) < 0) return {ok:false, error:'Das geht in diesem Status nicht.'};
+    if (type === 'start' && Number(me.isAdmin) !== 1 && !consentOk_(me.id))
+      return {ok:false, error:'FREIGABE_FEHLT: Bitte zuerst Standort-Freigabe erteilen (Freigabe-Ablauf in der App).'};
     const now = Date.now();
     append_('Schicht', {driverId:Number(me.id), type:type, at:now,
       atText:Utilities.formatDate(new Date(now), TZ, 'dd.MM.yyyy HH:mm:ss')});
+    logActivity_(me.id, 'schicht_' + type, {start:'Schicht gestartet',pause:'Pause begonnen',resume:'Pause beendet',end:'Schicht beendet'}[type]);
     if (type === 'pause' || type === 'end') clearLocation_(me.id);
     return {ok:true, error:null, type:type, at:now, serverTime:now};
   },
@@ -501,7 +556,36 @@ const ACTIONS = {
       append_('Streckenpunkte',{driverId:Number(me.id),lat:vals.lat,lng:vals.lng,accuracy:vals.accuracy,speed:speed==null?'':speed,heading:vals.heading,at:vals.updatedAt});
       if(pts.length>20000){pts.slice(19000).sort(function(a,b){return b._row-a._row;}).forEach(function(r){deleteRow_('Streckenpunkte',r._row);});}
     }
+    const lastAct = rows_('Aktivitaeten').filter(function(a){ return Number(a.driverId)===Number(me.id) && a.type==='standort'; })
+      .sort(function(a,b){ return Number(b.at)-Number(a.at); })[0];
+    if (!lastAct || vals.updatedAt - Number(lastAct.at) >= 60000)
+      logActivity_(me.id, 'standort', 'Standort aktualisiert' + (vals.speed!==''&&vals.speed!=null ? ' · ' + Math.round(Number(vals.speed)*3.6) + ' km/h' : ''));
     return {ok:true, error:null, updatedAt:vals.updatedAt};
+  },
+  activity: function(args) {
+    const me = auth_(args.token);
+    const allowed = ['hintergrund','vordergrund','verbindung_weg','verbindung_da','heartbeat','app_geoeffnet'];
+    const type = String(args.type || '');
+    if (allowed.indexOf(type) < 0) return {ok:false, error:'Aktivität unbekannt.'};
+    if (type === 'heartbeat') {
+      const lastHb = rows_('Aktivitaeten').filter(function(a){ return Number(a.driverId)===Number(me.id) && a.type==='heartbeat'; })
+        .sort(function(a,b){ return Number(b.at)-Number(a.at); })[0];
+      if (lastHb && Date.now() - Number(lastHb.at) < 45000) return {ok:true, throttled:true, serverTime:Date.now()};
+    }
+    logActivity_(me.id, type, String(args.detail || '').slice(0,200));
+    return {ok:true, serverTime:Date.now(), work:workLive_(me.id, Date.now())};
+  },
+  consentSave: function(args) {
+    const me = auth_(args.token);
+    const now = Date.now();
+    append_('Freigaben', {driverId:Number(me.id), location:Number(args.location)?1:0,
+      notifications:Number(args.notifications)?1:0, battery:Number(args.battery)?1:0,
+      platform:String(args.platform || '').slice(0,40), note:String(args.note || '').slice(0,200),
+      at:now, atText:Utilities.formatDate(new Date(now), TZ, 'dd.MM.yyyy HH:mm:ss')});
+    logActivity_(me.id, 'freigabe', 'Standort ' + (Number(args.location)?'erteilt':'fehlt') +
+      ', Benachrichtigungen ' + (Number(args.notifications)?'erteilt':'fehlt') +
+      ', Akku ' + (Number(args.battery)?'ohne Einschränkung':'PRÜFEN'));
+    return {ok:true, granted:!!Number(args.location), at:now};
   },
   locationStop: function(args) { const me=auth_(args.token); clearLocation_(me.id); return {ok:true}; },
   vacationCreate: function(args) {

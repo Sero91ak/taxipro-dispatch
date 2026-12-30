@@ -265,6 +265,90 @@ function renderNow(){
 window.loadAll=loadAll;
 window.goTab=t=>{tab=t;error='';notice='';render();window.scrollTo(0,0);};
 window.logout=async()=>{ stopLocation(); try{await api('logout',{token});}catch(e){} token='';state=null;localStorage.removeItem('taxi-token');render();};
+
+// ===== Hintergrund, Live-Aktivitäten, Freigabe (v3.1.0) =====
+// Native Brücke: In einer späteren Capacitor-App (iOS/Android) docken hier
+// Hintergrund-Standort + Push an, ohne Backend-Wechsel. In der Web-App ehrlich begrenzt.
+window.TaxiNativeBridge = window.TaxiNativeBridge || {
+  isNative: !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()),
+  startBackgroundLocation: async function(){ return {ok:false, reason:'web'}; },
+  stopBackgroundLocation: async function(){ return {ok:true}; }
+};
+let consentDraft = {location:0, notifications:0, battery:0};
+function platformName(){ const ua=navigator.userAgent||''; if(/iPhone|iPad|iPod/.test(ua)) return 'iPhone'; if(/Android/.test(ua)) return 'Android'; return 'Computer'; }
+function myConsent(){ return (state && state.consents || []).find(c=>c.driverId===state.me.id) || null; }
+function consentGranted(){ const c=myConsent(); if(c) return !!c.granted; try{return !!(JSON.parse(localStorage.getItem('taxi-consent')||'null')||{}).location;}catch(e){return false;} }
+function queueActivity(type, detail){
+  try{ const q=JSON.parse(localStorage.getItem('taxi-activity-queue')||'[]');
+    q.push({type, detail:detail||'', at:Date.now()}); localStorage.setItem('taxi-activity-queue', JSON.stringify(q.slice(-200))); }catch(e){}
+}
+async function sendActivity(type, detail){
+  if(!token || legacyMode){ queueActivity(type, detail); return; }
+  try{ await api('activity',{token,type,detail:detail||''}); }
+  catch(e){ queueActivity(type, detail); }
+}
+async function flushActivityQueue(){
+  if(!token || legacyMode || navigator.onLine===false) return;
+  let q=[]; try{ q=JSON.parse(localStorage.getItem('taxi-activity-queue')||'[]'); }catch(e){}
+  if(!q.length) return;
+  const rest=[];
+  for(const item of q){
+    try{ await api('activity',{token,type:item.type,detail:(item.detail||'')+' (nachgesendet '+fmtDateTime(item.at)+')'}); }
+    catch(e){ rest.push(item); }
+  }
+  try{ localStorage.setItem('taxi-activity-queue', JSON.stringify(rest)); }catch(e){}
+}
+function consentCard(){
+  const c=myConsent(), granted=consentGranted(), plat=platformName();
+  if(state.me.isAdmin) return '';
+  const steps = plat==='iPhone'
+    ? 'iPhone: Einstellungen → Datenschutz & Sicherheit → Ortungsdienste → Fahrer App/Safari → <b>Immer</b> + <b>Genauer Standort an</b>. Dann Einstellungen → Mitteilungen → Fahrer App → erlauben.'
+    : plat==='Android'
+    ? 'Android: Einstellungen → Apps → Fahrer App/Chrome → Berechtigungen → Standort → <b>Immer erlauben</b>. Dann Akku → <b>Ohne Einschränkung</b> (Akku-Optimierung aus) und Mitteilungen erlauben.'
+    : 'Am Computer: Standort und Mitteilungen im Browser erlauben.';
+  return `<section class="card"><h2>✅ Freigabe vor Schichtstart</h2>
+  <p>${granted?'<b style="color:#067647">Freigabe erteilt</b>'+(c&&c.at?' am '+fmtDateTime(c.at)+' Uhr':''):'<b style="color:#b42318">Freigabe fehlt</b> – ohne Standort-Freigabe startet die Schicht nicht.'}</p>
+  <p class="muted">Verfolgung nur während der Schicht. Bei Pause/Schichtende stoppt der Standort sofort. Arbeitszeit läuft auf dem Server weiter, auch wenn die App im Hintergrund ist.</p>
+  <p>${steps}</p>
+  <div class="grid">
+    <button class="btn dark" onclick="consentLocation()">1. Standort erlauben</button>
+    <button class="btn ghost" onclick="consentNotifications()">2. Mitteilungen erlauben</button>
+  </div>
+  <label class="row" style="gap:10px;margin:14px 0"><input type="checkbox" id="consentBattery" ${consentDraft.battery?'checked':''} onchange="consentDraft.battery=this.checked?1:0">
+    <span>3. Akku ohne Einschränkung eingestellt (Android) / App wird nicht weggewischt</span></label>
+  <button class="btn" style="width:100%" onclick="saveConsent()">4. Freigabe erteilen &amp; speichern</button>
+  <p class="muted">Standort: <b>${consentDraft.location||granted?'erteilt':'offen'}</b> · Mitteilungen: <b>${consentDraft.notifications||(c&&c.notifications)?'erteilt':'offen'}</b> · Akku: <b>${consentDraft.battery||(c&&c.battery)?'bestätigt':'offen'}</b></p></section>`;
+}
+window.consentLocation=function(){
+  if(!navigator.geolocation){ error='Standort auf diesem Gerät nicht verfügbar.'; render(); return; }
+  navigator.geolocation.getCurrentPosition(()=>{ consentDraft.location=1; notice='Standort erlaubt. Jetzt Freigabe speichern.'; render(); },
+    ()=>{ consentDraft.location=0; error='Standort nicht erlaubt. Bitte in den Handy-Einstellungen „Immer“ erlauben.'; render(); },
+    {enableHighAccuracy:true,timeout:15000});
+};
+window.consentNotifications=async function(){
+  if(!('Notification' in window)){ consentDraft.notifications=0; error='Mitteilungen auf diesem Gerät nicht verfügbar.'; render(); return; }
+  const p=await Notification.requestPermission();
+  consentDraft.notifications = p==='granted'?1:0;
+  notice = p==='granted'?'Mitteilungen erlaubt.':'Mitteilungen nicht erlaubt.';
+  render();
+};
+window.saveConsent=async function(){
+  if(!consentDraft.location && !consentGranted()){ error='Bitte zuerst Schritt 1: Standort erlauben.'; render(); return; }
+  const payload={location:consentDraft.location||1, notifications:consentDraft.notifications, battery:consentDraft.battery, platform:platformName()};
+  try{ localStorage.setItem('taxi-consent', JSON.stringify({...payload, at:Date.now()})); }catch(e){}
+  try{ await api('consentSave',{token,...payload}); notice='Freigabe gespeichert. Schicht kann starten.'; await refresh(); }
+  catch(e){ queueActivity('freigabe','Freigabe lokal erteilt, Server-Nachsendung offen'); notice='Freigabe auf dem Handy gespeichert. Server-Bestätigung wird nachgesendet (Backend-Update PRÜFEN).'; render(); }
+};
+function activityLabel(t){ return {login:'Login',logout:'Abgemeldet',schicht_start:'Schicht gestartet',schicht_pause:'Pause begonnen',schicht_resume:'Pause beendet',schicht_end:'Schicht beendet',standort:'Standort',hintergrund:'App in Hintergrund',vordergrund:'App in Vordergrund',verbindung_weg:'Verbindung verloren',verbindung_da:'Verbindung wieder da',heartbeat:'Aktiv (Heartbeat)',app_geoeffnet:'App geöffnet',freigabe:'Freigabe'}[t]||t; }
+function lastSeenText(driverId){
+  const acts=(state.activities||[]).filter(a=>a.driverId===driverId);
+  const loc=(state.locations||[]).find(l=>l.driverId===driverId);
+  const last=Math.max(acts.length?acts[0].at:0, loc?loc.updatedAt:0);
+  if(!last) return 'noch nicht gesehen';
+  const sec=Math.max(0,Math.round((Date.now()-last)/1000));
+  return sec<90?'zuletzt gesehen vor '+sec+' Sek.':'zuletzt gesehen '+fmtDateTime(last)+' Uhr';
+}
+
 function startTab(){
   const me=state.me, now=Date.now(), st=statusOf(state.events,me.id);
   const todayStart=new Date(dayKey(now)+'T00:00:00').getTime();
@@ -279,10 +363,11 @@ function startTab(){
     <div class="bigtime" id="liveTimer">${fmtDurSec(today)}</div><div>Heute gearbeitet · Sekunden laufen live</div>
     <p>Live-Standort: <b>${st.key==='work'?esc(locStatus):'aus'}</b>${st.key==='work'?' · nur während der Schicht, App offen lassen':''}</p>
     <div class="grid">
-    ${st.key==='off'?`<button class="btn" ${busy?'disabled':''} onclick="shift('start')">▶ Schicht starten</button>`:''}
+    ${st.key==='off'?(state.me.isAdmin||consentGranted()?`<button class="btn" ${busy?'disabled':''} onclick="shift('start')">▶ Schicht starten</button>`:`<button class="btn" disabled>▶ Schicht starten (erst Freigabe)</button>`):''}
     ${st.key==='work'?`<button class="btn white" ${busy?'disabled':''} onclick="shift('pause')">⏸ Pause</button><button class="btn red" ${busy?'disabled':''} onclick="shift('end')">■ Schichtende</button>`:''}
     ${st.key==='pause'?`<button class="btn green" ${busy?'disabled':''} onclick="shift('resume')">▶ Weiter</button><button class="btn red" ${busy?'disabled':''} onclick="shift('end')">■ Schichtende</button>`:''}
     </div></section>
+    ${consentCard()}
     <section class="card"><div class="grid3"><div><b>${fmtDur(today)}</b><br><span class="muted">Heute</span></div>
     <div><b>${fmtDur(week)}</b><br><span class="muted">7 Tage</span></div><div><b>${fmtDur(month)}</b><br><span class="muted">Monat</span></div></div></section>
     <section class="tiles" aria-label="Schnellbereiche">
@@ -526,7 +611,7 @@ function mapTab(){
   const fresh=freshLocations().filter(l=>isAdmin||l.driverId===state.me.id);
   const rows=state.drivers.filter(d=>d.active&&(isAdmin||d.id===state.me.id)).map(d=>{
     const l=fresh.find(x=>x.driverId===d.id),st=statusOf(state.events,d.id),v=speedKmh(l);
-    return `<button class="map-driver ${mapSelected===d.id?'sel':''}" onclick="focusDriver(${d.id})"><span class="taxi-car" style="background:${esc(d.color||'#f2b705')}">🚕</span><span class="map-driver-main"><b>${esc(d.name)}</b><small>${esc(d.vehicle||'')} · ${esc(st.label)}</small><small>${l?trafficLabel(l)+(v!==null?' · '+v+' km/h':'')+' · vor '+Math.max(0,Math.round((Date.now()-l.updatedAt)/1000))+' Sek.':'Kein Live-Standort'}</small></span><b class="map-speed">${v!==null?v+'<small> km/h</small>':'–'}</b></button>
+    return `<button class="map-driver ${mapSelected===d.id?'sel':''}" onclick="focusDriver(${d.id})"><span class="taxi-car" style="background:${esc(d.color||'#f2b705')}">🚕</span><span class="map-driver-main"><b>${esc(d.name)}</b><small>${esc(d.vehicle||'')} · ${esc(st.label)}</small><small>${l?trafficLabel(l)+(v!==null?' · '+v+' km/h':'')+' · vor '+Math.max(0,Math.round((Date.now()-l.updatedAt)/1000))+' Sek.':'Kein Live-Standort'} · ${esc(lastSeenText(d.id))}</small></span><b class="map-speed">${v!==null?v+'<small> km/h</small>':'–'}</b></button>
     ${l?`<div class="map-actions"><a target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}&travelmode=driving">🧭 Google Navigation</a></div>`:''}`;
   }).join('');
   setTimeout(()=>{loadTraffic(false);initLiveMap();},0);
@@ -598,6 +683,18 @@ function adminTab(){
     <td>${fmtDur(workedMs(state.events,d.id,monthStart,now))}</td></tr>`;}).join('')}</table>
   <label class="label">Monat exportieren</label><input class="input" id="exportMonth" type="month" value="${month}">
   <button class="btn dark" style="width:100%;margin-top:12px" onclick="exportCsv()">CSV für Google Sheets herunterladen</button></section>
+  <section class="card"><h3>🟢 Arbeitszeit live (Server) & Freigaben</h3>
+  <table><tr><th>Fahrer</th><th>Status</th><th>Arbeitszeit heute</th><th>Pause heute</th><th>Freigabe</th><th>Zuletzt gesehen</th></tr>
+  ${state.drivers.filter(d=>d.active).map(d=>{const w=(state.workLive||[]).find(x=>x.driverId===d.id),c=(state.consents||[]).find(x=>x.driverId===d.id),st=statusOf(state.events,d.id);
+    return `<tr><td><b>${esc(d.name)}</b><br><small class="muted">${esc(d.vehicle||'')}</small></td>
+    <td><span class="pill ${st.key==='work'?'green':st.key==='pause'?'':'gray'}">${esc(st.label)}</span></td>
+    <td><b>${w?fmtDurSec(w.todayWorkedMs+(w.status==='work'?Math.max(0,now-(w.serverTime||now)):0)):fmtDur(workedMs(state.events,d.id,new Date(dayKey(now)+'T00:00:00').getTime(),now))}</b></td>
+    <td>${w?fmtDur(w.todayPauseMs):'–'}</td>
+    <td>${d.isAdmin?'Admin':c&&c.granted?'<b style="color:#067647">erteilt</b>'+(c.at?'<br><small class="muted">'+fmtDateTime(c.at)+'</small>':''):'<b style="color:#b42318">fehlt</b>'}</td>
+    <td><small>${esc(lastSeenText(d.id))}</small></td></tr>`;}).join('')}</table>
+  <p class="muted">Arbeitszeit wird serverseitig aus Schichtstart/Pause/Ende gerechnet und läuft im Hintergrund weiter. Standort nur während Schicht, Pause/Ende stoppt sofort.</p></section>
+  <section class="card"><h3>📋 Live-Aktivitäten</h3>
+  ${(state.activities||[]).length?state.activities.slice(0,40).map(a=>`<div class="row between" style="padding:7px 0;border-bottom:1px solid #eee"><span><b>${esc(a.driverName||'Fahrer')}</b> · ${esc(activityLabel(a.type))}${a.detail?'<br><small class="muted">'+esc(a.detail)+'</small>':''}</span><b>${fmtTime(a.at)} Uhr</b></div>`).join(''):'<p class="muted">Noch keine Aktivitäten. Nach Backend-Update erscheinen Login, Schicht, Standort, Hintergrund/Vordergrund und Verbindung hier live.</p>'}</section>
   <section class="card"><h3>Fahrer & PINs</h3>
   ${state.drivers.map(d=>`<div class="row between" style="padding:9px 0">${avatar(d)}<span style="flex:1"><b>${esc(d.name)}</b><br><small class="muted">${esc(d.vehicle||'')} · PIN ${d.pin?'gesetzt':'fehlt'} · ${d.active?'aktiv':'inaktiv'}${d.blitzer?' · Blitzer frei':''}${d.isAdmin?' · Admin':''}</small></span>
     <button class="btn ghost small" onclick="editDriver(${d.id})">Ändern</button></div>`).join('')}
@@ -665,7 +762,7 @@ function startLocation(){
     const now=Date.now(); locStatus='aktiv';
     if(now-lastLocSent<15000) return; lastLocSent=now;
     api('locationUpdate',{token,lat:pos.coords.latitude,lng:pos.coords.longitude,
-      accuracy:pos.coords.accuracy||0,speed:pos.coords.speed,heading:pos.coords.heading}).catch(()=>{});
+      accuracy:pos.coords.accuracy||0,speed:pos.coords.speed,heading:pos.coords.heading}).catch(()=>queueActivity('standort','Standort offline, Nachsendung offen'));
   },()=>{const m='nicht erlaubt – Standort in den Handy-Einstellungen erlauben';if(locStatus!==m){locStatus=m;render();}},
   {enableHighAccuracy:true,maximumAge:10000,timeout:20000});
   if(navigator.wakeLock) navigator.wakeLock.request('screen').then(w=>wakeLock=w).catch(()=>{});
@@ -680,9 +777,14 @@ setInterval(()=>{
   if(el&&state) el.textContent=fmtDurSec(workedMs(state.events,state.me.id,new Date(dayKey(Date.now())+'T00:00:00').getTime(),Date.now()));
 },1000);
 setInterval(()=>{ if(token&&document.visibilityState==='visible'&&!busy) refresh().catch(()=>{}); },20000);
-document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible'&&token) refresh().catch(()=>{}); });
-window.addEventListener('online',()=>{ render(); if(token) refresh().catch(()=>{}); });
-window.addEventListener('offline',()=>render());
+document.addEventListener('visibilitychange',()=>{
+  if(!token) return;
+  if(document.visibilityState==='hidden'){ sendActivity('hintergrund','App in Hintergrund – Schicht/Arbeitszeit läuft serverseitig weiter'); }
+  else { sendActivity('vordergrund','App wieder im Vordergrund'); flushActivityQueue(); refresh().catch(()=>{}); }
+});
+setInterval(()=>{ if(token&&state&&statusOf(state.events,state.me.id).key==='work') sendActivity('heartbeat','Schicht läuft'); },60000);
+window.addEventListener('online',()=>{ render(); if(token){ sendActivity('verbindung_da','Internet wieder da'); flushActivityQueue(); refresh().catch(()=>{}); } });
+window.addEventListener('offline',()=>{ queueActivity('verbindung_weg','Internet verloren'); render(); });
 document.addEventListener('gesturestart',e=>e.preventDefault());
 document.addEventListener('dblclick',e=>e.preventDefault());
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
