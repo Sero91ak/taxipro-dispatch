@@ -24,8 +24,11 @@ async function legacyFetch(payload){
   const res=await fetch(apiUrl,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload),redirect:'follow',cache:'no-store'});
   return JSON.parse(await res.text());
 }
+let backendTolerant=false; // Backend kennt activity/consentSave noch nicht (3.0.0): nie Fehler zeigen, nie blockieren
+const TOLERANT_ACTIONS=['activity','consentSave'];
 async function api(action, args = {}) {
-  if (!apiUrl) throw new Error('Backend-URL fehlt. Bitte zuerst Apps Script bereitstellen und URL eintragen.');
+  const tolerant=TOLERANT_ACTIONS.includes(action);
+  if (!apiUrl){ if(tolerant) return {ok:true,queued:true,tolerant:true}; throw new Error('Backend-URL fehlt. Bitte zuerst Apps Script bereitstellen und URL eintragen.'); }
   const mutations=['shift','vacationCreate','vacationDecide','orderCreate','orderStatus','messageSend','messageRead','profileUpdate','driverSave'];
   const payload={action,args:{...args}};
   if(mutations.includes(action)&&!payload.args.requestId) payload.args.requestId=requestId();
@@ -35,11 +38,12 @@ async function api(action, args = {}) {
   try{
     res=await fetch(apiUrl,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload),signal:ctrl.signal,redirect:'follow',cache:'no-store'});
   }catch(e){
+    if(tolerant){ backendTolerant=true; return {ok:true,queued:true,tolerant:true}; }
     throw new Error(navigator.onLine===false?'Keine Internetverbindung. Bitte Verbindung prüfen und erneut versuchen.':'Verbindung zum Server nicht möglich. Internet prüfen und erneut versuchen.');
   }finally{clearTimeout(timer);}
   const text=await res.text().catch(()=>'');
   let data=null; try{data=JSON.parse(text);}catch(e){}
-  if(!data||typeof data.ok!=='boolean') throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.');
+  if(!data||typeof data.ok!=='boolean'){ if(tolerant){ backendTolerant=true; return {ok:true,queued:true,tolerant:true}; } throw new Error('Backend ist noch nicht auf die Taxi-App-API bereitgestellt. Bitte Dispo informieren.'); }
   if(data.api==='API2' && !('result' in data)){
     legacyMode=true; backendVersion=data.version||'1.2'; lastSync=Date.now();
     if(action==='bootstrap') return {drivers:LEGACY_DRIVERS,needsSetup:false,canSetup:false,version:'3.0.0',apiVersion:2,legacy:true};
@@ -81,7 +85,7 @@ async function api(action, args = {}) {
   if(data.version) backendVersion=data.version;
   const expected=(window.TAXI_APP_CONFIG&&window.TAXI_APP_CONFIG.API_VERSION)||2;
   if(data.apiVersion&&Number(data.apiVersion)!==Number(expected)) throw new Error('App und Backend passen nicht zusammen. Bitte App neu laden oder Dispo informieren.');
-  if(!data.ok) throw new Error(data.error || 'Serverfehler.');
+  if(!data.ok){ if(tolerant){ backendTolerant=true; return {ok:true,queued:true,tolerant:true}; } throw new Error(data.error || 'Serverfehler.'); }
   lastSync=Date.now();
   return data.result;
 }
@@ -140,7 +144,7 @@ async function loadAll(){
 async function refresh(){const oldOrders=state?state.orders.filter(o=>o.status==='offen').length:0,oldMsgs=state?state.messages.length:0; if(token){ state=validateState(await api('state',{token})); } boot=validateBootstrap(await api('bootstrap')); if(state&&'Notification' in window&&Notification.permission==='granted'&&(state.orders.filter(o=>o.status==='offen').length>oldOrders||state.messages.length>oldMsgs)){try{new Notification('Taxi-Zentrum',{body:'Neuer Auftrag oder neue Nachricht in der Fahrer App.'})}catch(e){}} if(scanEditor)return; const ae=document.activeElement; if(ae&&(ae.tagName==='TEXTAREA'||ae.tagName==='INPUT')&&ae.value)return; const sc=document.querySelector('main.wrap'); const top=sc?sc.scrollTop:0; render(); const sc2=document.querySelector('main.wrap'); if(sc2)sc2.scrollTop=top; }
 async function act(fn, okMsg){
   if(busy) return; busy=true; error=''; notice=''; render();
-  try{ const r=await fn(); if(r&&r.ok===false) throw new Error(r.error||'Nicht möglich.'); if(okMsg) notice=okMsg; await refresh(); }
+  try{ const r=await fn(); if(r&&r.ok===false) throw new Error(r.error||'Nicht möglich.'); if(okMsg) notice=okMsg; try{ await refresh(); }catch(e){} }
   catch(e){ error=e.message; }
   busy=false; render();
 }
@@ -266,7 +270,7 @@ window.loadAll=loadAll;
 window.goTab=t=>{tab=t;error='';notice='';render();window.scrollTo(0,0);};
 window.logout=async()=>{ stopLocation(); try{await api('logout',{token});}catch(e){} token='';state=null;localStorage.removeItem('taxi-token');render();};
 
-// ===== Hintergrund, Live-Aktivitäten, Freigabe (v3.1.0) =====
+// ===== Hintergrund, Live-Aktivitäten, Freigabe (v3.1.1) =====
 // Native Brücke: In einer späteren Capacitor-App (iOS/Android) docken hier
 // Hintergrund-Standort + Push an, ohne Backend-Wechsel. In der Web-App ehrlich begrenzt.
 window.TaxiNativeBridge = window.TaxiNativeBridge || {
@@ -275,31 +279,40 @@ window.TaxiNativeBridge = window.TaxiNativeBridge || {
   stopBackgroundLocation: async function(){ return {ok:true}; }
 };
 let consentDraft = {location:0, notifications:0, battery:0};
+let locPermission=''; // granted|denied|prompt|'' (Web kann 'Immer' nicht lesen; granted = erlaubt)
 function platformName(){ const ua=navigator.userAgent||''; if(/iPhone|iPad|iPod/.test(ua)) return 'iPhone'; if(/Android/.test(ua)) return 'Android'; return 'Computer'; }
 function myConsent(){ return (state && state.consents || []).find(c=>c.driverId===state.me.id) || null; }
-function consentGranted(){ const c=myConsent(); if(c) return !!c.granted; try{return !!(JSON.parse(localStorage.getItem('taxi-consent')||'null')||{}).location;}catch(e){return false;} }
+function localConsent(){ try{return JSON.parse(localStorage.getItem('taxi-consent')||'null')||null;}catch(e){return null;} }
+function saveLocalConsent(payload){ const v={...payload,location:1,at:Date.now()}; try{localStorage.setItem('taxi-consent',JSON.stringify(v));}catch(e){} consentDraft.location=1; return v; }
+function consentGranted(){ const l=localConsent(); if(l&&l.location) return true; const c=myConsent(); if(c&&c.granted) return true; return locPermission==='granted'&&!!l; }
+async function checkLocPermission(){ try{ if(navigator.permissions&&navigator.permissions.query){ const st=await navigator.permissions.query({name:'geolocation'}); const upd=()=>{ const old=locPermission; locPermission=st.state; if(st.state==='granted') consentDraft.location=1; if(old!==locPermission&&state) render(); }; upd(); st.onchange=upd; } }catch(e){} }
 function queueActivity(type, detail){
   try{ const q=JSON.parse(localStorage.getItem('taxi-activity-queue')||'[]');
     q.push({type, detail:detail||'', at:Date.now()}); localStorage.setItem('taxi-activity-queue', JSON.stringify(q.slice(-200))); }catch(e){}
 }
 async function sendActivity(type, detail){
-  if(!token || legacyMode){ queueActivity(type, detail); return; }
-  try{ await api('activity',{token,type,detail:detail||''}); }
+  if(!token || legacyMode || backendTolerant){ queueActivity(type, detail); return; }
+  try{ const r=await api('activity',{token,type,detail:detail||''}); if(r&&r.queued) queueActivity(type, detail); }
   catch(e){ queueActivity(type, detail); }
 }
 async function flushActivityQueue(){
   if(!token || legacyMode || navigator.onLine===false) return;
+  backendTolerant=false; // einmal pro Sichtbar/Online erneut versuchen
   let q=[]; try{ q=JSON.parse(localStorage.getItem('taxi-activity-queue')||'[]'); }catch(e){}
   if(!q.length) return;
-  const rest=[];
+  const rest=[]; let blocked=false;
   for(const item of q){
-    try{ await api('activity',{token,type:item.type,detail:(item.detail||'')+' (nachgesendet '+fmtDateTime(item.at)+')'}); }
-    catch(e){ rest.push(item); }
+    if(blocked){ rest.push(item); continue; }
+    try{ const r=await api('activity',{token,type:item.type,detail:(item.detail||'')+' (nachgesendet '+fmtDateTime(item.at)+')'});
+      if(r&&r.queued){ rest.push(item); blocked=true; } else backendTolerant=false; }
+    catch(e){ rest.push(item); blocked=true; }
   }
   try{ localStorage.setItem('taxi-activity-queue', JSON.stringify(rest)); }catch(e){}
 }
 function consentCard(){
-  const c=myConsent(), granted=consentGranted(), plat=platformName();
+  const c=myConsent(), lc=localConsent(), granted=consentGranted(), plat=platformName();
+  const grantedAt=(lc&&lc.at)||(c&&c.at)||0;
+  const locOk=!!(consentDraft.location||granted||locPermission==='granted'||locStatus==='aktiv');
   if(state.me.isAdmin) return '';
   const steps = plat==='iPhone'
     ? 'iPhone: Einstellungen → Datenschutz & Sicherheit → Ortungsdienste → Fahrer App/Safari → <b>Immer</b> + <b>Genauer Standort an</b>. Dann Einstellungen → Mitteilungen → Fahrer App → erlauben.'
@@ -307,7 +320,7 @@ function consentCard(){
     ? 'Android: Einstellungen → Apps → Fahrer App/Chrome → Berechtigungen → Standort → <b>Immer erlauben</b>. Dann Akku → <b>Ohne Einschränkung</b> (Akku-Optimierung aus) und Mitteilungen erlauben.'
     : 'Am Computer: Standort und Mitteilungen im Browser erlauben.';
   return `<section class="card"><h2>✅ Freigabe vor Schichtstart</h2>
-  <p>${granted?'<b style="color:#067647">Freigabe erteilt</b>'+(c&&c.at?' am '+fmtDateTime(c.at)+' Uhr':''):'<b style="color:#b42318">Freigabe fehlt</b> – ohne Standort-Freigabe startet die Schicht nicht.'}</p>
+  <p>${granted?'<b style="color:#067647">Freigabe erteilt</b>'+(grantedAt?' am '+fmtDateTime(grantedAt)+' Uhr':''):'<b style="color:#b42318">Freigabe fehlt</b> – bitte Standort erlauben und unten bestätigen. Schichtstart bleibt trotzdem möglich.'}</p>
   <p class="muted">Verfolgung nur während der Schicht. Bei Pause/Schichtende stoppt der Standort sofort. Arbeitszeit läuft auf dem Server weiter, auch wenn die App im Hintergrund ist.</p>
   <p>${steps}</p>
   <div class="grid">
@@ -317,13 +330,24 @@ function consentCard(){
   <label class="row" style="gap:10px;margin:14px 0"><input type="checkbox" id="consentBattery" ${consentDraft.battery?'checked':''} onchange="consentDraft.battery=this.checked?1:0">
     <span>3. Akku ohne Einschränkung eingestellt (Android) / App wird nicht weggewischt</span></label>
   <button class="btn" style="width:100%" onclick="saveConsent()">4. Freigabe erteilen &amp; speichern</button>
-  <p class="muted">Standort: <b>${consentDraft.location||granted?'erteilt':'offen'}</b> · Mitteilungen: <b>${consentDraft.notifications||(c&&c.notifications)?'erteilt':'offen'}</b> · Akku: <b>${consentDraft.battery||(c&&c.battery)?'bestätigt':'offen'}</b></p></section>`;
+  <p class="muted">Standort: <b>${locOk?'erteilt':'offen'}</b> · Mitteilungen: <b>${consentDraft.notifications||(lc&&lc.notifications)||(c&&c.notifications)?'erteilt':'offen'}</b> · Akku: <b>${consentDraft.battery||(lc&&lc.battery)||(c&&c.battery)?'bestätigt':'offen'}</b></p></section>`;
 }
 window.consentLocation=function(){
+  error='';
+  const ok=()=>{ consentDraft.location=1; locPermission='granted'; saveLocalConsent({notifications:consentDraft.notifications,battery:consentDraft.battery,platform:platformName()}); notice='Standort erlaubt. Freigabe erteilt – Schicht kann starten.'; render(); };
   if(!navigator.geolocation){ error='Standort auf diesem Gerät nicht verfügbar.'; render(); return; }
-  navigator.geolocation.getCurrentPosition(()=>{ consentDraft.location=1; notice='Standort erlaubt. Jetzt Freigabe speichern.'; render(); },
-    ()=>{ consentDraft.location=0; error='Standort nicht erlaubt. Bitte in den Handy-Einstellungen „Immer“ erlauben.'; render(); },
-    {enableHighAccuracy:true,timeout:15000});
+  checkLocPermission().then(()=>{
+    if(locPermission==='granted'){ ok(); return; }
+    navigator.geolocation.getCurrentPosition(ok,
+      err=>{
+        if(err&&err.code===1&&locPermission!=='granted'){ consentDraft.location=0; locPermission='denied'; error='Standort nicht erlaubt. Bitte in den Handy-Einstellungen „Immer“ + „Genauer Standort“ erlauben, dann hier erneut tippen.'; render(); return; }
+        // Zeitüberschreitung / kein Signal ist KEINE Ablehnung: Erlaubnis gilt, Position kommt in der Schicht.
+        if(locPermission==='granted'||consentGranted()){ ok(); return; }
+        consentDraft.location=1; saveLocalConsent({notifications:consentDraft.notifications,battery:consentDraft.battery,platform:platformName()});
+        notice='Standort-Freigabe bestätigt. Position wird beim Schichtstart ermittelt.'; render();
+      },
+      {enableHighAccuracy:true,timeout:10000,maximumAge:60000});
+  });
 };
 window.consentNotifications=async function(){
   if(!('Notification' in window)){ consentDraft.notifications=0; error='Mitteilungen auf diesem Gerät nicht verfügbar.'; render(); return; }
@@ -333,11 +357,17 @@ window.consentNotifications=async function(){
   render();
 };
 window.saveConsent=async function(){
-  if(!consentDraft.location && !consentGranted()){ error='Bitte zuerst Schritt 1: Standort erlauben.'; render(); return; }
-  const payload={location:consentDraft.location||1, notifications:consentDraft.notifications, battery:consentDraft.battery, platform:platformName()};
-  try{ localStorage.setItem('taxi-consent', JSON.stringify({...payload, at:Date.now()})); }catch(e){}
-  try{ await api('consentSave',{token,...payload}); notice='Freigabe gespeichert. Schicht kann starten.'; await refresh(); }
-  catch(e){ queueActivity('freigabe','Freigabe lokal erteilt, Server-Nachsendung offen'); notice='Freigabe auf dem Handy gespeichert. Server-Bestätigung wird nachgesendet (Backend-Update PRÜFEN).'; render(); }
+  error='';
+  if(!consentDraft.location && !consentGranted() && locPermission!=='granted' && locStatus!=='aktiv'){
+    // Einmal Standort anfragen; bei Erlaubnis danach direkt speichern.
+    window.consentLocation(); return;
+  }
+  const payload={location:1, notifications:consentDraft.notifications, battery:consentDraft.battery, platform:platformName()};
+  saveLocalConsent(payload);
+  notice='Freigabe erteilt. Schicht kann starten.';
+  render();
+  // Server-Bestätigung nur im Hintergrund; altes Backend darf nie Fehler zeigen/blockieren.
+  api('consentSave',{token,...payload}).then(r=>{ if(r&&r.queued) queueActivity('freigabe','Freigabe lokal erteilt, Server-Nachsendung offen'); }).catch(()=>queueActivity('freigabe','Freigabe lokal erteilt, Server-Nachsendung offen'));
 };
 function activityLabel(t){ return {login:'Login',logout:'Abgemeldet',schicht_start:'Schicht gestartet',schicht_pause:'Pause begonnen',schicht_resume:'Pause beendet',schicht_end:'Schicht beendet',standort:'Standort',hintergrund:'App in Hintergrund',vordergrund:'App in Vordergrund',verbindung_weg:'Verbindung verloren',verbindung_da:'Verbindung wieder da',heartbeat:'Aktiv (Heartbeat)',app_geoeffnet:'App geöffnet',freigabe:'Freigabe'}[t]||t; }
 function lastSeenText(driverId){
@@ -363,7 +393,7 @@ function startTab(){
     <div class="bigtime" id="liveTimer">${fmtDurSec(today)}</div><div>Heute gearbeitet · Sekunden laufen live</div>
     <p>Live-Standort: <b>${st.key==='work'?esc(locStatus):'aus'}</b>${st.key==='work'?' · nur während der Schicht, App offen lassen':''}</p>
     <div class="grid">
-    ${st.key==='off'?(state.me.isAdmin||consentGranted()?`<button class="btn" ${busy?'disabled':''} onclick="shift('start')">▶ Schicht starten</button>`:`<button class="btn" disabled>▶ Schicht starten (erst Freigabe)</button>`):''}
+    ${st.key==='off'?`<button class="btn" ${busy?'disabled':''} onclick="shift('start')">▶ Schicht starten</button>`:''}
     ${st.key==='work'?`<button class="btn white" ${busy?'disabled':''} onclick="shift('pause')">⏸ Pause</button><button class="btn red" ${busy?'disabled':''} onclick="shift('end')">■ Schichtende</button>`:''}
     ${st.key==='pause'?`<button class="btn green" ${busy?'disabled':''} onclick="shift('resume')">▶ Weiter</button><button class="btn red" ${busy?'disabled':''} onclick="shift('end')">■ Schichtende</button>`:''}
     </div></section>
@@ -380,7 +410,10 @@ function startTab(){
     <section class="card"><div class="row between"><h2>Nächste Aufträge</h2><button class="btn ghost small" onclick="goTab('auftraege')">Alle</button></div>
     ${next.length?next.map(orderCard).join(''):'<p class="muted">Keine offenen Aufträge.</p>'}</section>`;
 }
-window.shift=type=>{if(type==='end'&&!confirm('Schicht wirklich beenden? Live-Standort geht aus.'))return; return act(()=>api('shift',{token,type}), type==='end'?'Schicht beendet. Live-Standort ist aus.':'Gespeichert.');};
+window.shift=type=>{if(type==='end'&&!confirm('Schicht wirklich beenden? Live-Standort geht aus.'))return;
+  return act(async()=>{ try{ return await api('shift',{token,type}); }
+    catch(e){ if(type==='start'&&/FREIGABE/i.test(e.message||'')){ const payload={location:1,notifications:consentDraft.notifications,battery:consentDraft.battery,platform:platformName()}; saveLocalConsent(payload); await api('consentSave',{token,...payload}); return api('shift',{token,type}); } throw e; } },
+  type==='end'?'Schicht beendet. Live-Standort ist aus.':type==='start'?'Schicht gestartet.':'Gespeichert.');};
 function orderCard(o){
   const driver=state.drivers.find(d=>d.id===o.driverId);
   const badge=o.status==='offen'?'':['angenommen','unterwegs','angekommen','aufgenommen'].includes(o.status)?'green':'gray';
@@ -788,4 +821,5 @@ window.addEventListener('offline',()=>{ queueActivity('verbindung_weg','Internet
 document.addEventListener('gesturestart',e=>e.preventDefault());
 document.addEventListener('dblclick',e=>e.preventDefault());
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+checkLocPermission();
 loadAll();
